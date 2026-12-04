@@ -195,14 +195,23 @@ class Hardware:
 
 def run_subspace_ilc(sub: SubspaceILC, hw: Hardware, y_target: np.ndarray, n_iter=15,
                      sketch_step=2.0, oversample=2, damping=1.0, gain=1.0,
+                     lam_min=1e-4, lam_max=1e2, resketch_after=3, remeasure=True,
                      U_target=None, seed=0, verbose=True):
     """Online loop. Only hw.measure() touches the device; the model is never used.
 
-    sketch_step : perturbation size in whitened units (ensemble std = 1).
-    damping     : Levenberg-Marquardt damping relative to the largest eigenvalue
-                  of J^T W J; multiplied by 4 on a rejected step, divided by 2 on accept.
-    U_target    : if given, the true hardware fidelity is logged (evaluation only).
-    Returns (best c, log).
+    sketch_step    : perturbation size in whitened units (ensemble std = 1).
+    damping        : initial Levenberg-Marquardt damping relative to the largest
+                     eigenvalue of J^T W J; x4 on a rejected step, /2 on accept,
+                     kept within [lam_min, lam_max] so it can never freeze the loop.
+    resketch_after : re-estimate J by a fresh sketch at the current point after
+                     this many consecutive rejections (Broyden drift / noise), and
+                     reset the damping.
+    remeasure      : measure the current pulse again every iteration and compare
+                     the candidate against that fresh value, so an accepted point's
+                     lucky (low-noise) measurement does not block later steps.
+    U_target       : if given, the true hardware fidelity is logged (evaluation only).
+    Returns (final c, log). Each iteration costs 1 run (+1 with remeasure); a
+    re-sketch costs r + oversample runs.
     """
     rng = np.random.default_rng(seed)
     r = sub.r
@@ -221,15 +230,18 @@ def run_subspace_ilc(sub: SubspaceILC, hw: Hardware, y_target: np.ndarray, n_ite
         w = hw.shots / np.maximum(1 - y ** 2, 1 / hw.shots)
         return float(np.sum(w * (y - y_target) ** 2))
 
-    log = {"F_hw": [], "cost": [], "runs": [], "accepted": [], "c": []}
+    log = {"F_hw": [], "cost": [], "runs": [], "accepted": [], "c": [], "resketch_runs": []}
     c = np.zeros(r)
     y = hw.measure(c)
 
-    # randomized sketch of the hardware Jacobian in the subspace (r + oversample runs)
-    Om = rng.standard_normal((r, r + oversample))
-    Om *= sketch_step / np.linalg.norm(Om, axis=0, keepdims=True)
-    dY = np.stack([hw.measure(c + Om[:, j]) - y for j in range(Om.shape[1])], axis=1)
-    J = dY @ np.linalg.pinv(Om)
+    def sketch(c, y):
+        """Randomized sketch of the hardware Jacobian in the subspace (r + oversample runs)."""
+        Om = rng.standard_normal((r, r + oversample))
+        Om *= sketch_step / np.linalg.norm(Om, axis=0, keepdims=True)
+        dY = np.stack([hw.measure(c + Om[:, j]) - y for j in range(Om.shape[1])], axis=1)
+        return dY @ np.linalg.pinv(Om)
+
+    J = sketch(c, y)
 
     def record(accepted):
         log["F_hw"].append(truth(c))
@@ -244,7 +256,16 @@ def run_subspace_ilc(sub: SubspaceILC, hw: Hardware, y_target: np.ndarray, n_ite
 
     record(True)
     lam = damping
+    n_reject = 0
     for _ in range(n_iter):
+        if n_reject >= resketch_after:
+            J = sketch(c, y)
+            lam, n_reject = damping, 0
+            log["resketch_runs"].append(hw.runs)
+            if verbose:
+                print(f"   re-sketched the Jacobian (runs {hw.runs})")
+        if remeasure and len(log["F_hw"]) > 1:
+            y = hw.measure(c)                       # fresh, unbiased value at the current point
         w = hw.shots / np.maximum(1 - y ** 2, 1 / hw.shots)
         A = J * np.sqrt(w)[:, None]
         b = -(y - y_target) * np.sqrt(w)
@@ -257,10 +278,12 @@ def run_subspace_ilc(sub: SubspaceILC, hw: Hardware, y_target: np.ndarray, n_ite
         J = J + np.outer((y_new - y) - J @ s, s) / max(s @ s, 1e-12)
         if cost(y_new) < cost(y):
             c, y = c_new, y_new
-            lam = max(lam / 2, 1e-6)
+            lam = max(lam / 2, lam_min)
+            n_reject = 0
             record(True)
         else:
-            lam *= 4
+            lam = min(lam * 4, lam_max)
+            n_reject += 1
             record(False)
     return c, log
 
