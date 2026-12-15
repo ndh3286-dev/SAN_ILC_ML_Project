@@ -23,14 +23,39 @@ Hilbert space: cavity (n_cav) x qubit (n_q), cavity first.
 from __future__ import annotations
 
 import copy
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
 import qutip as qt
 from scipy.linalg import expm
+from scipy.special import jv
 
 TWO_PI = 2 * np.pi
 CHANNELS = ["xi_re", "xi_im", "qx", "qy"]
+_DISP_CACHE: dict = {}          # displacement operators D(xi): parameter-independent
+_DISP_CACHE_MAX = 4096
+
+# LAPACK/BLAS release the GIL, so stacks of small dense problems (one per slice) split
+# across threads run in parallel. The Python-level rollout loops do not, so those stay serial.
+THREADS = max(1, min(4, (os.cpu_count() or 2) - 1))
+_POOL = None
+
+
+def _chunked(fn, *arrays):
+    """fn over chunks of stacked arrays (axis 0) on a thread pool; results concatenated."""
+    global _POOL
+    n = arrays[0].shape[0]
+    if THREADS == 1 or n < 2 * THREADS:
+        return fn(*arrays)
+    if _POOL is None:
+        _POOL = ThreadPoolExecutor(THREADS)
+    idx = np.array_split(np.arange(n), THREADS)
+    parts = list(_POOL.map(lambda i: fn(*(a[i[0]:i[-1] + 1] for a in arrays)), idx))
+    if isinstance(parts[0], tuple):
+        return tuple(np.concatenate(z) for z in zip(*parts))
+    return np.concatenate(parts)
 
 
 # --------------------------------------------------------------------------- #
@@ -75,59 +100,125 @@ class CavityControls:
     def copy(self): return CavityControls(self.dt, self.u.copy())
 
 
+# Monomials conj(xi)^p xi^q in which H(xi) is a polynomial (degree <= 2 in each)
+_MONO = ((0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (1, 1), (2, 1), (1, 2), (2, 2))
+PARAM_NAMES = ("chi", "chi_prime", "kerr_cav", "kerr_qubit")
+
+
 class CavityQubitModel:
+    """Displaced-frame dispersive model.
+
+    H is linear in every parameter theta and a polynomial in xi, so it is assembled from
+    fixed operators (as qilc's `_alpha_terms`):
+        H(xi) = sum_m c_m(xi) O_m + Ox Hx + Oy Hy,   c_m = conj(xi)^p xi^q,
+        O_m   = sum_theta theta T_theta,m
+    which also gives dH/dtheta (T_theta) and dH/dxi (dc_m/dxi) without matrix products.
+    Rollouts propagate exp(-i H dt) psi by a Taylor series (no diagonalization); the
+    forward sensitivities d psi/d theta ride along in the same series (augmented
+    generator, Van Loan), as qilc.sensitivity does with its ODE solver.
+    """
+
     def __init__(self, p: CavityQubitParams, pad: int = 20):
         self.p = p
         nc, nq = p.n_cav, p.n_q
         self.dims = [nc, nq]
-        self.D = nc * nq
+        self.D = D = nc * nq
         Ic, Iq = np.eye(nc), np.eye(nq)
         a_c = np.diag(np.sqrt(np.arange(1, nc)), 1)
         q_q = np.diag(np.sqrt(np.arange(1, nq)), 1)
-        self.a = np.kron(a_c, Iq).astype(complex)
-        self.ad = self.a.conj().T
-        self.n = self.ad @ self.a
-        self.I = np.eye(self.D, dtype=complex)
+        self.a = a = np.kron(a_c, Iq).astype(complex)
+        self.ad = ad = self.a.conj().T
+        self.n = n = self.ad @ self.a
+        self.I = I = np.eye(self.D, dtype=complex)
         q = np.kron(Ic, q_q).astype(complex)
-        self.Q = q.conj().T @ q
+        self.Q = Q = q.conj().T @ q
         self.Q2 = q.conj().T @ q.conj().T @ q @ q
         self.Hx = TWO_PI * 0.5 * (q + q.conj().T)
         self.Hy = TWO_PI * 0.5 * 1j * (q.conj().T - q)
         self.H_static = -TWO_PI * p.kerr_qubit / 2 * self.Q2
+        # N = (a+xi)^+(a+xi) and N^2 - N = (a+xi)^+2 (a+xi)^2, expanded in the monomials
+        Z = np.zeros_like(I)
+        N_t = {(0, 0): n, (1, 0): a, (0, 1): ad, (1, 1): I}
+        NN_t = {(0, 0): n @ n - n, (1, 0): n @ a + a @ n - a, (0, 1): n @ ad + ad @ n - ad,
+                (2, 0): a @ a, (0, 2): ad @ ad, (1, 1): a @ ad + ad @ a + 2 * n - I,
+                (2, 1): 2 * a, (1, 2): 2 * ad, (2, 2): I}
+        M = len(_MONO)
+        self._T = {     # dH/dtheta, per monomial: (M, D*D)
+            "chi": np.stack([-TWO_PI * N_t.get(m, Z) @ Q for m in _MONO]),
+            "chi_prime": np.stack([-np.pi * NN_t.get(m, Z) @ Q for m in _MONO]),
+            "kerr_cav": np.stack([-np.pi * NN_t.get(m, Z) for m in _MONO]),
+            "kerr_qubit": np.stack([-np.pi * self.Q2 if m == (0, 0) else Z for m in _MONO]),
+        }
+        self._T = {k: v.reshape(M, D * D) for k, v in self._T.items()}
+        self._O = sum(getattr(p, k) * T for k, T in self._T.items())          # (M, D*D)
         # padded cavity operator for accurate displacements, cropped afterwards
         self._pad = pad
         ap = np.diag(np.sqrt(np.arange(1, nc + pad)), 1)
         self._ap, self._apd = ap, ap.conj().T
 
     # ---- Hamiltonian pieces ----------------------------------------------
+    @staticmethod
+    def _mono(xi):
+        """c_m(xi) = conj(xi)^p xi^q, shape (..., M)."""
+        xi = np.asarray(xi, complex)
+        xb = np.conj(xi)
+        return np.stack([xb ** pp * xi ** qq for pp, qq in _MONO], axis=-1)
+
+    @staticmethod
+    def _dmono(xi):
+        """(dc_m/dxi_re, dc_m/dxi_im), each (..., M)."""
+        xi = np.asarray(xi, complex)
+        xb = np.conj(xi)
+        dre, dim = [], []
+        for pp, qq in _MONO:
+            d_xb = pp * xb ** (pp - 1) * xi ** qq if pp else np.zeros_like(xi)
+            d_x = qq * xb ** pp * xi ** (qq - 1) if qq else np.zeros_like(xi)
+            dre.append(d_xb + d_x)
+            dim.append(-1j * d_xb + 1j * d_x)
+        return np.stack(dre, axis=-1), np.stack(dim, axis=-1)
+
     def N_op(self, xi):
         return self.n + np.conj(xi) * self.a + xi * self.ad + abs(xi) ** 2 * self.I
 
     def hamiltonian(self, xi, ox, oy, N=None):
-        """H for one slice [rad/us]."""
-        p = self.p
-        N = self.N_op(xi) if N is None else N
-        NN = N @ N - N
-        return (TWO_PI * (-p.chi * N @ self.Q - p.chi_prime / 2 * NN @ self.Q - p.kerr_cav / 2 * NN)
-                + self.H_static + ox * self.Hx + oy * self.Hy)
+        """H for one slice [rad/us]. (`N` is accepted for backward compatibility, unused.)"""
+        D = self.D
+        return (self._mono(xi) @ self._O).reshape(D, D) + ox * self.Hx + oy * self.Hy
+
+    def hamiltonians(self, ctrl: CavityControls):
+        """H of every slice, (N_slices, D, D), in one matrix product."""
+        D = self.D
+        if not hasattr(self, "_OHxy"):   # [O_m..., Hx, Hy]: the drives join the same product
+            self._OHxy = np.vstack([self._O, self.Hx.reshape(1, -1), self.Hy.reshape(1, -1)])
+        coef = np.hstack([self._mono(ctrl.xi), ctrl.u[2][:, None], ctrl.u[3][:, None]])
+        return (coef @ self._OHxy).reshape(-1, D, D)
 
     def dH_dxi(self, xi, N=None):
         """(dH/dxi_re, dH/dxi_im) [rad/us]."""
-        p = self.p
-        N = self.N_op(xi) if N is None else N
-        out = []
-        for dN in (self.a + self.ad + 2 * xi.real * self.I,
-                   1j * (self.ad - self.a) + 2 * xi.imag * self.I):
-            dNN = N @ dN + dN @ N - dN
-            out.append(TWO_PI * (-p.chi * dN @ self.Q - p.chi_prime / 2 * dNN @ self.Q
-                                 - p.kerr_cav / 2 * dNN))
-        return out
+        D = self.D
+        dre, dim = self._dmono(xi)
+        return [(dre @ self._O).reshape(D, D), (dim @ self._O).reshape(D, D)]
+
+    def dH_dparam(self, name, xi):
+        """dH/dtheta [rad/us per MHz] for one slice (H is linear in every parameter)."""
+        if name not in self._T:
+            raise ValueError(f"no derivative for parameter {name!r}; have {PARAM_NAMES}")
+        return (self._mono(xi) @ self._T[name]).reshape(self.D, self.D)
 
     def displacement(self, xi) -> np.ndarray:
-        """D(xi) on the full space (computed on a padded cavity, then cropped)."""
+        """D(xi) on the full space (computed on a padded cavity, then cropped).
+        Independent of the model parameters, so cached across models."""
         nc = self.p.n_cav
-        Dc = expm(xi * self._apd - np.conj(xi) * self._ap)[:nc, :nc]
-        return np.kron(Dc, np.eye(self.p.n_q))
+        key = (nc, self.p.n_q, self._pad, complex(xi))
+        out = _DISP_CACHE.get(key)
+        if out is None:
+            Dc = expm(xi * self._apd - np.conj(xi) * self._ap)[:nc, :nc]
+            out = np.kron(Dc, np.eye(self.p.n_q))
+            out.setflags(write=False)
+            if len(_DISP_CACHE) >= _DISP_CACHE_MAX:
+                _DISP_CACHE.pop(next(iter(_DISP_CACHE)))
+            _DISP_CACHE[key] = out
+        return out
 
     # ---- states ------------------------------------------------------------
     def ket(self, n_cav_state, q_level):
@@ -135,17 +226,50 @@ class CavityQubitModel:
         v[n_cav_state * self.p.n_q + q_level] = 1
         return v
 
-    # ---- rollout -------------------------------------------------------------
+    # ---- propagation -----------------------------------------------------------
+    @staticmethod
+    def _expm_apply(H, Y, dt, B=None, tol=1e-15):
+        """exp(-i H dt) Y for Y (D, m), by a Chebyshev expansion (Bessel coefficients) on
+        the Gershgorin bounds of H; about ||H dt||/2 + 15 matrix products, no diagonalization.
+
+        With B (p, D, D) and Y = [psi, dpsi_1..p] (D, 1+p), the same series is applied to the
+        augmented generator [[H, 0], [B_i, H]] (Van Loan): column i becomes
+        U dpsi_i + (dU/dtheta_i) psi, the exact derivative of the slice propagator.
+        """
+        d = H.diagonal().real
+        rad = np.abs(H).sum(axis=1) - np.abs(d)
+        lo, hi = float(np.min(d - rad)), float(np.max(d + rad))
+        c, r = 0.5 * (hi + lo), 0.5 * (hi - lo)
+        x = r * dt
+        K = int(x + 20 + 2 * np.sqrt(x))                     # |J_k(x)| < 1e-16 beyond (with margin
+        a = jv(np.arange(K + 1), x) * (-1j) ** np.arange(K + 1)       # for the derivative columns)
+        a[1:] *= 2
+        Hn = H.copy()
+        Hn.flat[:: H.shape[0] + 1] -= c
+        Hn /= r
+
+        def apply(Z):
+            out = Hn @ Z
+            if B is not None:
+                out[:, 1:] += (B @ Z[:, 0]).T / r
+            return out
+
+        T0, T1 = Y, apply(Y)
+        out = a[0] * T0 + a[1] * T1
+        for k in range(2, K + 1):
+            T0, T1 = T1, 2 * apply(T1) - T0
+            out += a[k] * T1
+            if abs(a[k]) < tol and k > x:
+                break
+        return out * np.exp(-1j * c * dt)
+
     def slice_eig(self, ctrl: CavityControls):
-        """Eigen-decomposition and propagator of every slice."""
-        Nsl, D = ctrl.n_slices, self.D
-        lam = np.empty((Nsl, D))
-        V = np.empty((Nsl, D, D), dtype=complex)
-        xi, ox, oy = ctrl.xi, ctrl.u[2], ctrl.u[3]
-        for k in range(Nsl):
-            lam[k], V[k] = np.linalg.eigh(self.hamiltonian(xi[k], ox[k], oy[k]))
+        """Eigen-decomposition and propagator of every slice (used by the control Jacobian)."""
+        lam, V = _chunked(np.linalg.eigh, self.hamiltonians(ctrl))
         ph = np.exp(-1j * lam * ctrl.dt)
-        U = (V * ph[:, None, :]) @ V.conj().transpose(0, 2, 1)
+        # contiguous V^+ so the stacked product runs in BLAS (a transposed view does not)
+        Vh = np.ascontiguousarray(V.conj().transpose(0, 2, 1))
+        U = _chunked(np.matmul, V * ph[:, None, :], Vh)
         return lam, V, ph, U
 
     @staticmethod
@@ -158,9 +282,36 @@ class CavityQubitModel:
 
     def rollout(self, ctrl: CavityControls, psi0):
         """Displaced-frame states at every slice boundary (N+1, D) and the lab-frame final state."""
-        _, _, _, U = self.slice_eig(ctrl)
-        states = self.propagate(U, psi0)
+        H = self.hamiltonians(ctrl)
+        states = np.empty((ctrl.n_slices + 1, self.D), dtype=complex)
+        psi = states[0] = np.asarray(psi0, complex)
+        for k in range(ctrl.n_slices):
+            psi = states[k + 1] = self._expm_apply(H[k], psi[:, None], ctrl.dt)[:, 0]
         return states, self.displacement(ctrl.xi[-1]) @ states[-1]
+
+    def rollout_sensitivity(self, ctrl: CavityControls, psi0, names):
+        """Forward sensitivities (as qilc.sensitivity / Piccolo): states (N+1, D) and their
+        exact derivatives d psi_k / d theta (N+1, D, p) for the parameters `names`, in one pass:
+
+            psi_{k+1}  = U_k psi_k,     dpsi_{k+1} = U_k dpsi_k + (dU_k/dtheta) psi_k
+
+        about the cost of one rollout (the derivative columns share the Taylor series),
+        instead of 2p rollouts for central differences, and with no step-size error.
+        """
+        names = list(names)
+        D, p, Nsl = self.D, len(names), ctrl.n_slices
+        H = self.hamiltonians(ctrl)
+        C = self._mono(ctrl.xi)                                   # (Nsl, M)
+        T = np.stack([self._T[n] for n in names])                  # (p, M, D*D)
+        states = np.empty((Nsl + 1, D), dtype=complex)
+        dstates = np.zeros((Nsl + 1, D, p), dtype=complex)
+        Y = np.zeros((D, 1 + p), dtype=complex)
+        Y[:, 0] = states[0] = np.asarray(psi0, complex)
+        for k in range(Nsl):
+            B = (C[k] @ T).reshape(p, D, D)
+            Y = self._expm_apply(H[k], Y, ctrl.dt, B=B)
+            states[k + 1], dstates[k + 1] = Y[:, 0], Y[:, 1:]
+        return states, dstates
 
 
 # --------------------------------------------------------------------------- #
@@ -306,20 +457,43 @@ class CatILC:
         lab-frame final state. With shots: +/-1 binomial estimates."""
         m = self.model if model is None else model
         states, psi_T = m.rollout(ctrl, self.psi0)
-        settings = np.arange(self.n_candidates) if settings is None else np.asarray(settings)
-        pos, o = np.divmod(settings, self.n_obs)
-        xi = np.concatenate([[0.0], ctrl.xi])                        # frame at boundary k
-        y = np.empty(len(settings))
-        for p in np.unique(pos):
-            k = self.checkpoints[p]
-            lab = m.displacement(xi[k]) @ states[k]
-            sel = pos == p
-            ops = self.obs.ops[o[sel]]
-            y[sel] = np.einsum("d,ode,e->o", lab.conj(), ops, lab).real
+        y, _ = self._measure(m, ctrl, states, None, settings)
         if shots is not None:
             rng = np.random.default_rng() if rng is None else rng
             y = 2 * rng.binomial(shots, np.clip((1 + y) / 2, 0, 1)) / shots - 1
         return y, psi_T
+
+    def simulate_jac(self, ctrl: CavityControls, names, model=None, settings=None):
+        """Noiseless observables y for `settings` (default: every candidate) and their exact
+        derivatives dy/dtheta (n_settings, p) from one forward-sensitivity rollout, plus the
+        lab-frame final state. y = <psi_lab|O|psi_lab>, so dy = 2 Re <O psi_lab|d psi_lab>."""
+        m = self.model if model is None else model
+        states, dstates = m.rollout_sensitivity(ctrl, self.psi0, names)
+        y, J = self._measure(m, ctrl, states, dstates, settings)
+        return y, J, m.displacement(ctrl.xi[-1]) @ states[-1]
+
+    def _measure(self, m, ctrl, states, dstates, settings):
+        """<O> (and d<O>/dtheta if dstates is given) at the settings' (time, observable)."""
+        all_obs = settings is None
+        settings = np.arange(self.n_candidates) if all_obs else np.asarray(settings)
+        pos, o = np.divmod(settings, self.n_obs)
+        xi = np.concatenate([[0.0], ctrl.xi])                        # frame at boundary k
+        y = np.empty(len(settings))
+        J = None if dstates is None else np.empty((len(settings), dstates.shape[2]))
+        D = m.D
+        for p in np.unique(pos):
+            k = self.checkpoints[p]
+            Dk = m.displacement(xi[k])
+            lab = Dk @ states[k]
+            sel = pos == p
+            if all_obs:      # every observable: one product with the stacked operators
+                Ol = (self.obs.ops.reshape(-1, D) @ lab).reshape(-1, D)[o[sel]]
+            else:
+                Ol = np.einsum("ode,e->od", self.obs.ops[o[sel]], lab)
+            y[sel] = (Ol @ lab.conj()).real
+            if J is not None:
+                J[sel] = 2 * (Ol.conj() @ (Dk @ dstates[k])).real
+        return y, J
 
     # ---- analytic Jacobian of the lab-frame final state -------------------------
     def state_jacobian(self, ctrl: CavityControls, model=None):
@@ -328,34 +502,39 @@ class CatILC:
         psi_lab = D(xi_N) U_N ... U_1 psi0. Slice derivative by Daleckii-Krein,
         backward product G_n = D(xi_N) U_N ... U_{n+1}; the last slice's xi also
         enters through D(xi_N) (central difference on the displacement).
+        The per-slice work (eigh, V^+ dH V, ...) is done on whole stacks of slices
+        (threaded); only the backward product is a loop.
         """
         m = self.model if model is None else model
         Nsl, dt, D = ctrl.n_slices, ctrl.dt, m.D
         lam, V, ph, U = m.slice_eig(ctrl)
         states = m.propagate(U, self.psi0)
         xi = ctrl.xi
+        Vh = np.ascontiguousarray(V.conj().transpose(0, 2, 1))
+        diff = lam[:, :, None] - lam[:, None, :]
+        same = np.abs(diff) < 1e-10
+        Gk = np.where(same, -1j * dt * ph[:, :, None],
+                      (ph[:, :, None] - ph[:, None, :]) / np.where(same, 1.0, diff))
+        del diff, same
+        w = np.matmul(Vh, states[:-1, :, None])                       # (Nsl, D, 1)
+        dre, dim = m._dmono(xi)
+        dpsi = np.zeros((Nsl, D, 4), dtype=complex)                    # (dU_k/du_c) psi_k
+        for c in range(4):
+            if not self.active[c]:
+                continue
+            if c < 2:
+                B = ((dre if c == 0 else dim) @ m._O).reshape(Nsl, D, D)
+                Mc = _chunked(lambda vh, b, v: vh @ b @ v, Vh, B, V)
+            else:
+                Hc = m.Hx if c == 2 else m.Hy
+                Mc = _chunked(lambda vh, v: vh @ (Hc @ v), Vh, V)
+            dpsi[:, :, c] = np.matmul(V, np.matmul(Gk * Mc, w))[:, :, 0]
+            del Mc
         DN = m.displacement(xi[-1])
         J = np.zeros((D, 4, Nsl), dtype=complex)
         G = DN.copy()
-        for n in range(Nsl, 0, -1):
-            k = n - 1
-            Vn = V[k]
-            diff = lam[k][:, None] - lam[k][None, :]
-            same = np.abs(diff) < 1e-10
-            Gk = np.where(same, -1j * dt * ph[k][:, None],
-                          (ph[k][:, None] - ph[k][None, :]) / np.where(same, 1.0, diff))
-            w = Vn.conj().T @ states[k]
-            dHs = []
-            if self.active[0] or self.active[1]:
-                dHs += m.dH_dxi(xi[k])
-            else:
-                dHs += [None, None]
-            dHs += [m.Hx, m.Hy]
-            for c, B in enumerate(dHs):
-                if not self.active[c] or B is None:
-                    continue
-                dpsi = Vn @ ((Gk * (Vn.conj().T @ B @ Vn)) @ w)
-                J[:, c, k] = (G @ dpsi) * self.scales[c]
+        for k in range(Nsl - 1, -1, -1):
+            J[:, :, k] = (G @ dpsi[k]) * self.scales
             G = G @ U[k]
         # final displacement depends on xi_N
         h = 1e-6
@@ -424,8 +603,13 @@ class CatILC:
         return ctrl, info
 
     # ---- parameter fit and measurement design --------------------------------------
-    def parameter_jacobian(self, ctrl, names, theta, fd_step=1e-3):
-        """dy/dtheta for every candidate setting, shape (n_candidates, p)."""
+    def parameter_jacobian(self, ctrl, names, theta, fd_step=1e-3, method="sensitivity"):
+        """dy/dtheta for every candidate setting, shape (n_candidates, p).
+        method="sensitivity": exact, one forward-sensitivity rollout (simulate_jac);
+        "fd": central differences (2p rollouts)."""
+        if method == "sensitivity":
+            m = CavityQubitModel(with_params(self.base, names, theta))
+            return self.simulate_jac(ctrl, names, model=m)[1]
         cols = []
         for i in range(len(theta)):
             h = fd_step * max(abs(theta[i]), 1e-3)
@@ -442,7 +626,8 @@ class CatILC:
         w = shots / np.maximum(1 - y ** 2, 1 / shots)
         return w[:, None, None] * Jth[:, :, None] * Jth[:, None, :]
 
-    def select_settings(self, Jth, n_settings, y, shots, required_times=None, kinds=None):
+    def select_settings(self, Jth, n_settings, y, shots, required_times=None, kinds=None,
+                        times=None, prior_info=None):
         """Greedy D-optimal choice of (time, observable) settings for estimating theta.
 
         Candidates are every checkpoint time x every observable (qubit Paulis, P(gamma),
@@ -451,22 +636,26 @@ class CatILC:
         required_times : checkpoint positions that must get at least one setting
             (its most informative one is taken first), e.g. [-1] for the final time.
         kinds : restrict candidates to these observable kinds (e.g. ["P", "ZP"]).
+        times : restrict candidates to these checkpoint positions (e.g. [-1]).
+        prior_info : (p, p) prior precision added to the Fisher information
+            (Bayesian D-optimality). Without it, parameters the data cannot fix
+            dominate log det and the greedy picks chase them.
         Settings are distinct (no repeats). Returns sorted flat setting indices.
         """
         p = Jth.shape[1]
-        F_s = self.fisher_per_setting(Jth, y, shots)
-        allowed = np.ones(self.n_candidates, bool)
-        if kinds is not None:
-            ok = np.array([k in kinds for k in self.obs.kinds])
-            allowed &= np.tile(ok, len(self.checkpoints))
-        F = 1e-12 * np.eye(p)
+        w_s = shots / np.maximum(1 - y ** 2, 1 / shots)
+        allowed = self._allowed(kinds, times)
+        F = 1e-12 * np.eye(p) if prior_info is None else np.array(prior_info, float)
         chosen = []
 
         def best(mask):
+            # log det(F + w j j^T) = log det F + log(1 + w j^T F^-1 j): rank-1 update,
+            # so the greedy pick is the largest w j^T F^-1 j (all candidates at once)
             idx = np.flatnonzero(mask & allowed)
             idx = idx[~np.isin(idx, chosen)]
-            vals = [np.linalg.slogdet(F + F_s[s])[1] for s in idx]
-            return int(idx[int(np.argmax(vals))])
+            Jc = Jth[idx]
+            gain = w_s[idx] * np.einsum("sp,pq,sq->s", Jc, np.linalg.inv(F), Jc)
+            return int(idx[int(np.argmax(gain))])
 
         K = len(self.checkpoints)
         for rp in ([] if required_times is None else required_times):
@@ -474,10 +663,37 @@ class CatILC:
             pos = int(rp) % K
             mask[pos * self.n_obs:(pos + 1) * self.n_obs] = True
             s = best(mask)
-            chosen.append(s); F = F + F_s[s]
+            chosen.append(s); F = F + w_s[s] * np.outer(Jth[s], Jth[s])
         while len(chosen) < n_settings:
             s = best(np.ones(self.n_candidates, bool))
-            chosen.append(s); F = F + F_s[s]
+            chosen.append(s); F = F + w_s[s] * np.outer(Jth[s], Jth[s])
+        return np.sort(np.array(chosen))
+
+    def _allowed(self, kinds=None, times=None):
+        allowed = np.ones(self.n_candidates, bool)
+        if kinds is not None:
+            ok = np.array([k in kinds for k in self.obs.kinds])
+            allowed &= np.tile(ok, len(self.checkpoints))
+        if times is not None:
+            K = len(self.checkpoints)
+            tmask = np.zeros(K, bool)
+            tmask[[int(t) % K for t in times]] = True
+            allowed &= np.repeat(tmask, self.n_obs)
+        return allowed
+
+    def random_settings(self, n_settings, rng, required_times=None, kinds=None, times=None):
+        """Uniformly random distinct settings (baseline for select_settings), with the
+        same constraints: one random setting at each required time, then the rest
+        uniformly over the allowed candidates."""
+        allowed = self._allowed(kinds, times)
+        K = len(self.checkpoints)
+        chosen = []
+        for rp in ([] if required_times is None else required_times):
+            pos = int(rp) % K
+            idx = np.flatnonzero(allowed[pos * self.n_obs:(pos + 1) * self.n_obs]) + pos * self.n_obs
+            chosen.append(int(rng.choice(idx)))
+        idx = np.setdiff1d(np.flatnonzero(allowed), chosen)
+        chosen += rng.choice(idx, n_settings - len(chosen), replace=False).tolist()
         return np.sort(np.array(chosen))
 
     def fit_parameters(self, names, theta0, history, shots, prior=None, prior_std=None,
@@ -493,6 +709,12 @@ class CatILC:
             m = CavityQubitModel(with_params(self.base, names, th))
             return np.concatenate([self.simulate(c, model=m, settings=s)[0] for c, s, _ in history])
 
+        def predict_jac(th):
+            """Predictions and exact dy/dtheta (forward sensitivities), one rollout per pulse."""
+            m = CavityQubitModel(with_params(self.base, names, th))
+            out = [self.simulate_jac(c, names, model=m, settings=s)[:2] for c, s, _ in history]
+            return np.concatenate([o[0] for o in out]), np.vstack([o[1] for o in out])
+
         def cost(th, yp):
             return float(np.sum((w * (y_meas - yp)) ** 2) + np.sum(((th - prior) / prior_std) ** 2))
 
@@ -500,15 +722,11 @@ class CatILC:
             return float(np.sum((w * (y_meas - yp)) ** 2) / len(y_meas))
 
         def gauss_newton(theta):
-            yp = predict(theta)
+            yp, Jth = predict_jac(theta)
             f = cost(theta, yp)
-            Jth = np.zeros((len(y_meas), len(theta)))
-            for _ in range(n_gn):
-                for i in range(len(theta)):
-                    h = 1e-3 * max(abs(theta[i]), 1e-3)
-                    tp, tm = theta.copy(), theta.copy()
-                    tp[i] += h; tm[i] -= h
-                    Jth[:, i] = (predict(tp) - predict(tm)) / (2 * h)
+            for it in range(n_gn):
+                if it > 0:
+                    yp, Jth = predict_jac(theta)     # exact Jacobian at the accepted point
                 A = np.vstack([w[:, None] * Jth, np.diag(1 / prior_std)])
                 b = np.concatenate([w * (y_meas - yp), (prior - theta) / prior_std])
                 step = np.linalg.lstsq(A, b, rcond=None)[0]
@@ -556,10 +774,29 @@ class CatILC:
         return theta, info
 
 
+def print_fit_update(names, theta_old, theta_new, theta_std, theta_hw, chi2_pred, chi2_fit, scanned,
+                     chi2_warn=3.0):
+    """Per-iteration report of a parameter fit.
+
+    chi2_pred: chi^2/meas of the newest data under the previous fit (before refitting),
+    i.e. how well the model predicted data it had not seen. chi2_fit: after refitting on
+    all data. theta_hw is the simulated hardware value (reference only; never used by the fit).
+    """
+    print(f"   fit: chi2/meas on new data {chi2_pred:.2f} (previous fit) -> {chi2_fit:.2f} (refit, all data)"
+          + ("  [grid scan]" if scanned else ""))
+    print(f"     {'parameter':<12}{'previous':>12}{'new':>12}{'change':>12}{'± std':>11}{'hardware':>12}{'error/std':>11}")
+    for n, a, b, sd, hw in zip(names, theta_old, theta_new, theta_std, theta_hw):
+        z = (b - hw) / sd if sd > 0 else float("nan")
+        print(f"     {n:<12}{a:>12.6g}{b:>12.6g}{b - a:>+12.3g}{sd:>11.3g}{hw:>12.6g}{z:>+11.2f}")
+    if chi2_fit > chi2_warn:
+        print(f"     WARNING: chi2/meas {chi2_fit:.1f} >> 1 after the fit: the fitted model cannot reproduce "
+              "the data (missing or mis-set parameter); the planned pulse will not transfer.")
+
+
 def run_final_state_ilc(ilc: CatILC, ctrl0: CavityControls, target, hardware_params: CavityQubitParams,
                         fit_names, scan=None, prior_std=None, n_iter=6, r_rank=8, n_plan_steps=15,
                         anchor=1e-2, reg=1e-3, n_settings=16, required_times=(-1,), kinds=None,
-                        shots=1000, seed=0, verbose=True, fitter=None):
+                        shots=1000, seed=0, verbose=True, fitter=None, design="fisher"):
     """measure -> fit theta -> plan the final state on the fitted model (from ctrl0)
     -> pick the next settings (times x phase-space points) by Fisher information.
 
@@ -569,6 +806,13 @@ def run_final_state_ilc(ilc: CatILC, ctrl0: CavityControls, target, hardware_par
     fitter : optional replacement for the built-in Gauss-Newton fit, e.g. a
              map_fit.MapFitter; called as fitter(history, theta) -> (theta, info). Its
              parameter names and prior nominals replace fit_names / the base values.
+    design : how the measured settings are chosen each iteration (same budget,
+             n_settings x shots, in every case):
+             "fisher"        Bayesian D-optimal over time x observable (default)
+             "random"        uniformly random over time x observable
+             "fisher_final"  D-optimal, final time only
+             "random_final"  random, final time only
+             required_times is honoured by all four.
     Returns (final controls, log); log["settings"][i] are the flat setting indices
     measured at iteration i (decode with ilc.setting_info).
     """
@@ -577,20 +821,29 @@ def run_final_state_ilc(ilc: CatILC, ctrl0: CavityControls, target, hardware_par
     if fitter is not None:
         fit_names = fitter.names
         theta_nom = np.asarray(fitter.params.nominal, float)
+        prior_sd = np.asarray(fitter.params.prior_sigma_theta(np.zeros(len(fit_names))), float)
     else:
         theta_nom = np.array([getattr(ilc.base, n) for n in fit_names], float)
+        prior_sd = (np.ones(len(fit_names)) if prior_std is None else np.asarray(prior_std, float))
+    prior_info = np.diag(1 / prior_sd ** 2)
     theta = theta_nom.copy()
     req = None if required_times is None else list(required_times)
+    if design not in ("fisher", "random", "fisher_final", "random_final"):
+        raise ValueError(f"unknown design {design!r}")
+    d_times = [-1] if design.endswith("_final") else None
+    d_rng = np.random.default_rng([seed, 1])          # separate stream from the shot noise
 
     def pick(c, th):
+        if design.startswith("random"):
+            return ilc.random_settings(n_settings, d_rng, required_times=req, kinds=kinds, times=d_times)
         m = CavityQubitModel(with_params(ilc.base, fit_names, th))
-        Jth = ilc.parameter_jacobian(c, fit_names, th)
-        y, _ = ilc.simulate(c, model=m)
-        return ilc.select_settings(Jth, n_settings, y, shots, required_times=req, kinds=kinds)
+        y, Jth, _ = ilc.simulate_jac(c, fit_names, model=m)      # y and exact dy/dtheta, one pass
+        return ilc.select_settings(Jth, n_settings, y, shots, required_times=req, kinds=kinds,
+                                   times=d_times, prior_info=prior_info)
 
     pos = pick(ctrl0, theta)
     log = {"F_hw": [], "F_model": [], "theta": [], "theta_std": [], "chi2": [], "settings": [],
-           "fit_names": list(fit_names)}
+           "fit_names": list(fit_names), "design": design}
     c_k, hist = ctrl0, []
     for it in range(n_iter + 1):
         F_hw = ilc.state_fidelity(c_k, target, model=hw)
@@ -603,6 +856,13 @@ def run_final_state_ilc(ilc: CatILC, ctrl0: CavityControls, target, hardware_par
             break
         y_meas, _ = ilc.simulate(c_k, model=hw, settings=pos, shots=shots, rng=rng)
         hist.append((c_k, pos, y_meas))
+        # how well the current fitted model predicts the NEW data, before refitting on it
+        w_new = np.sqrt(shots / np.maximum(1 - y_meas ** 2, 1 / shots))
+        y_prev, _ = ilc.simulate(c_k, model=CavityQubitModel(with_params(ilc.base, fit_names, theta)),
+                                 settings=pos)
+        chi2_pred = float(np.mean((w_new * (y_meas - y_prev)) ** 2))
+        log.setdefault("chi2_pred", []).append(chi2_pred)
+        theta_old = theta.copy()
         if fitter is not None:
             theta, info = fitter(hist, theta)
         else:
@@ -616,8 +876,10 @@ def run_final_state_ilc(ilc: CatILC, ctrl0: CavityControls, target, hardware_par
                                           n_steps=n_plan_steps, reg=reg, anchor=anchor)
         log["F_model"].append(pinfo["fidelity"][-1])
         if verbose:
-            print(f"   fit chi2/meas {info['chi2_per_meas']:.2f}" + (" (grid scan)" if info["scanned"] else "")
-                  + f" | planned model fidelity {pinfo['fidelity'][0]:.5f} -> {pinfo['fidelity'][-1]:.5f}")
+            print_fit_update(fit_names, theta_old, theta, info["theta_std"],
+                             [getattr(hardware_params, n) for n in fit_names],
+                             chi2_pred, info["chi2_per_meas"], info["scanned"])
+            print(f"   planned model fidelity {pinfo['fidelity'][0]:.5f} -> {pinfo['fidelity'][-1]:.5f}")
         pos = pick(c_k, theta)
     return c_k, log
 

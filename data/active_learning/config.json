@@ -1,0 +1,82 @@
+{
+ "nominal": {
+  "chi": 0.15,
+  "chi_prime": 0.0,
+  "kerr_cav": 3.3e-05,
+  "kerr_qubit": 220.0,
+  "n_cav": 30,
+  "n_q": 3
+ },
+ "hardware": {
+  "chi": 0.1,
+  "chi_prime": 0.0015
+ },
+ "nbar": 3.0,
+ "dt": 0.004,
+ "t_ramp": 0.04,
+ "t_pi2": 0.04,
+ "grid_extent": 3.0,
+ "grid_step": 0.5,
+ "checkpoint_every": 25,
+ "shots": 1000,
+ "n_settings": 16,
+ "n_iter": 5,
+ "r_rank": 8,
+ "n_plan_steps": 20,
+ "anchor": 0.01,
+ "fit": [
+  "chi",
+  "chi_prime"
+ ],
+ "prior_std": [
+  0.015,
+  0.002
+ ],
+ "scan": {
+  "chi": [
+   0.1,
+   0.2
+  ],
+  "chi_prime": [
+   -0.004,
+   0.004
+  ]
+ },
+ "map_priors": [
+  [
+   "normal",
+   "chi",
+   {
+    "sigma_rel": 0.1
+   }
+  ],
+  [
+   "normal",
+   "chi_prime",
+   {
+    "sigma": 0.002
+   }
+  ],
+  [
+   "lognormal",
+   "kerr_cav",
+   {
+    "factor": 3
+   }
+  ],
+  [
+   "normal",
+   "kerr_qubit",
+   {
+    "sigma": 2.0
+   }
+  ]
+ ],
+ "map_search": {
+  "n_scan": 16,
+  "scan_starts": 2,
+  "max_starts": 2,
+  "ridge_max_dirs": 1,
+  "max_nfev": 60
+ }
+}

@@ -178,8 +178,11 @@ class MapFitter:
 
     def __init__(self, params: ParameterSet, predict, shots, n_scan=64, scan_starts=3,
                  ridge_check=True, ridge_step=0.25, ridge_max_dirs=2, max_starts=3,
-                 diff_step=0.05, max_nfev=60, seed=0, verbose=True):
+                 diff_step=0.05, max_nfev=60, seed=0, verbose=True, predict_jac=None):
         self.params, self.predict, self.shots = params, predict, shots
+        # predict_jac(theta, history) -> (y, dy/dtheta): exact Jacobian (e.g. forward
+        # sensitivities), used by the local fits and the posterior instead of differences
+        self.predict_jac = predict_jac
         self.n_scan, self.scan_starts = int(n_scan), int(scan_starts)
         self.ridge_check, self.ridge_step = ridge_check, ridge_step
         self.ridge_max_dirs, self.max_starts = int(ridge_max_dirs), int(max_starts)
@@ -209,9 +212,22 @@ class MapFitter:
             r = resid(z)
             return float(r @ r)
 
+        def jac_data(z):
+            """W^(1/2) dy/dz (exact, from predict_jac)."""
+            n_eval[0] += 1
+            _, dy = self.predict_jac(self.params.from_z(z), history)
+            return w[:, None] * dy * self.params.dtheta_dz(z)[None, :]
+
+        def jac(z):
+            return np.vstack([-jac_data(z), np.eye(len(z))])
+
         def solve(z_start):
-            sol = least_squares(resid, z_start, method="trf", diff_step=self.diff_step,
-                                max_nfev=self.max_nfev, x_scale=1.0)
+            if self.predict_jac is not None:
+                sol = least_squares(resid, z_start, jac=jac, method="trf", max_nfev=self.max_nfev,
+                                    x_scale=1.0)
+            else:
+                sol = least_squares(resid, z_start, method="trf", diff_step=self.diff_step,
+                                    max_nfev=self.max_nfev, x_scale=1.0)
             return sol.x, 2 * sol.cost        # least_squares cost = 0.5 * sum r^2
 
         z0 = np.zeros(len(self.params)) if self.z is None else self.z
@@ -239,9 +255,12 @@ class MapFitter:
         self.z = z_hat
 
         # posterior / identifiability at the optimum (central differences of the data residual)
-        h = self.diff_step
-        A = np.stack([-(resid_data(z_hat + h * e) - resid_data(z_hat - h * e)) / (2 * h)
-                      for e in np.eye(len(z_hat))], axis=1)       # W^(1/2) dy/dz
+        if self.predict_jac is not None:
+            A = jac_data(z_hat)                                    # W^(1/2) dy/dz, exact
+        else:
+            h = self.diff_step
+            A = np.stack([-(resid_data(z_hat + h * e) - resid_data(z_hat - h * e)) / (2 * h)
+                          for e in np.eye(len(z_hat))], axis=1)
         r = resid_data(z_hat)
         s = np.linalg.svd(A, compute_uv=False)
         cov_z = np.linalg.inv(A.T @ A + np.eye(len(z_hat)))

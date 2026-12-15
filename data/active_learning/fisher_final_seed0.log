@@ -1,0 +1,31 @@
+iter 0: hardware state fidelity 0.15346  theta [0.15 0.  ]
+   fit: chi2/meas on new data 407.21 (previous fit) -> 0.63 (refit, all data)  [grid scan]
+     parameter       previous         new      change      ± std    hardware  error/std
+     chi                 0.15    0.100108     -0.0499    0.00111         0.1      +0.10
+     chi_prime              0  0.00153505    +0.00154   0.000515      0.0015      +0.07
+   planned model fidelity 0.15282 -> 0.57666
+iter 1: hardware state fidelity 0.57526  theta [0.10011 0.00154]
+   fit: chi2/meas on new data 0.92 (previous fit) -> 0.77 (refit, all data)
+     parameter       previous         new      change      ± std    hardware  error/std
+     chi             0.100108    0.100134   +2.59e-05    0.00087         0.1      +0.15
+     chi_prime     0.00153505  0.00147518   -5.99e-05   0.000403      0.0015      -0.06
+   planned model fidelity 0.15340 -> 0.57634
+iter 2: hardware state fidelity 0.57566  theta [0.10013 0.00148]
+   fit: chi2/meas on new data 1.30 (previous fit) -> 0.94 (refit, all data)
+     parameter       previous         new      change      ± std    hardware  error/std
+     chi             0.100134     0.10003   -0.000104    0.00074         0.1      +0.04
+     chi_prime     0.00147518   0.0015641   +8.89e-05   0.000343      0.0015      +0.19
+   planned model fidelity 0.15269 -> 0.57631
+iter 3: hardware state fidelity 0.57508  theta [0.10003 0.00156]
+   fit: chi2/meas on new data 1.44 (previous fit) -> 1.07 (refit, all data)
+     parameter       previous         new      change      ± std    hardware  error/std
+     chi              0.10003    0.100228   +0.000198   0.000655         0.1      +0.35
+     chi_prime      0.0015641  0.00150068   -6.34e-05   0.000303      0.0015      +0.00
+   planned model fidelity 0.15290 -> 0.57729
+iter 4: hardware state fidelity 0.57546  theta [0.10023 0.0015 ]
+   fit: chi2/meas on new data 0.61 (previous fit) -> 0.97 (refit, all data)
+     parameter       previous         new      change      ± std    hardware  error/std
+     chi             0.100228    0.100309   +8.03e-05   0.000597         0.1      +0.52
+     chi_prime     0.00150068  0.00155891   +5.82e-05   0.000276      0.0015      +0.21
+   planned model fidelity 0.15207 -> 0.57843
+iter 5: hardware state fidelity 0.57506  theta [0.10031 0.00156]
