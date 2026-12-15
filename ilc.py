@@ -683,8 +683,14 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
                           hardware_model: TwoQubitModel, fit_names, scan=None, prior_std=None,
                           n_iter=8, r_rank=8, n_plan_steps=10, anchor=1e-2, reg=1e-3, gain=1.0,
                           warm_start=False, n_times=4, required_times=None, shots=1000,
-                          substeps=4, seed=0, verbose=True):
+                          substeps=4, seed=0, verbose=True, fitter=None):
     """Hardware loop: measure -> fit theta -> plan for the final unitary on the fitted model.
+
+    fitter : optional replacement for the built-in Gauss-Newton fit, e.g. a
+             map_fit.MapFitter (MAP fit with physical priors). Called as
+             fitter(history, theta) -> (theta, info); its parameter names and prior
+             nominals replace fit_names / the base values (fit_names, scan and
+             prior_std are then ignored).
 
     The hardware measurements (n_times checkpoints, shot noise) only identify the
     parameters theta; the pulse is then planned on the fitted model to reach
@@ -702,7 +708,11 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
     comp = ilc.model.computational_indices()
     T = U_target.full() if isinstance(U_target, qt.Qobj) else np.asarray(U_target)
     T = T[:, comp] if T.shape[1] != len(comp) else T
-    theta_nom = np.array([get_param(base_params, n) for n in fit_names])
+    if fitter is not None:
+        fit_names = fitter.names
+        theta_nom = np.asarray(fitter.params.nominal, float)
+    else:
+        theta_nom = np.array([get_param(base_params, n) for n in fit_names])
     theta = theta_nom.copy()
 
     def pick_times(c, model, th):
@@ -731,10 +741,15 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
         y_meas, _ = ilc.simulate_rollout(c_k, model=hardware_model, substeps=substeps,
                                          shots=shots, rng=rng, times=pos)
         hist.append((c_k, pos, y_meas))
-        theta, fit_model, info = ilc.fit_parameters(base_params, fit_names, theta, hist, shots=shots,
-                                                    prior=theta_nom, prior_std=prior_std, scan=scan)
+        if fitter is not None:
+            theta, info = fitter(hist, theta)
+            fit_model = with_parameters(base_params, fit_names, theta)
+        else:
+            theta, fit_model, info = ilc.fit_parameters(base_params, fit_names, theta, hist, shots=shots,
+                                                        prior=theta_nom, prior_std=prior_std, scan=scan)
         log["theta_std"].append(info["theta_std"])
         log["chi2"].append(info["chi2_per_meas"])
+        log.setdefault("fits", []).append(info.get("fit"))
 
         # 2. plan for the final unitary on the fitted model
         ilc.model = fit_model
