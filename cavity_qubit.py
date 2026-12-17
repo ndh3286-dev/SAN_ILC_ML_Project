@@ -888,7 +888,7 @@ def run_final_state_ilc(ilc: CatILC, ctrl0: CavityControls, target, hardware_par
 # Animation: Wigner functions during a rollout, next to the pulse
 # --------------------------------------------------------------------------- #
 def animate_rollout(model: CavityQubitModel, ctrl: CavityControls, psi0, path, title="",
-                    n_frames=120, fps=15, xmax=3.5, n_grid=81, dpi=80):
+                    n_frames=200, fps=15, xmax=3.5, n_grid=81, dpi=80, slow_edges=0.2, slow_factor=6.0):
     """Save a GIF of the cavity Wigner function during a rollout, next to the pulse.
 
     Left: Wigner functions of the lab-frame cavity state conditioned on the qubit
@@ -896,13 +896,21 @@ def animate_rollout(model: CavityQubitModel, ctrl: CavityControls, psi0, path, t
     the cat's interference fringes, which have opposite sign in the two branches).
     Right: the pulse waveforms (cavity field xi; qubit drive), with a circle on each
     channel and a vertical line at the current time. Returns `path`.
+
+    Playback slows down in the first and last `slow_edges` us (where the state
+    changes fastest): frames are sampled `slow_factor` times more densely in time
+    there, at a constant frame rate. slow_factor=1 gives uniform sampling.
     """
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation, PillowWriter
 
     states, _ = model.rollout(ctrl, psi0)
     N, u, tm = ctrl.n_slices, ctrl.u, ctrl.t_mid
-    ks = np.unique(np.linspace(0, N, n_frames).round().astype(int))
+    t_edge = np.arange(N + 1) * ctrl.dt
+    weight = np.where((t_edge < slow_edges) | (t_edge > ctrl.duration - slow_edges), slow_factor, 1.0)
+    progress = np.concatenate([[0.0], np.cumsum(0.5 * (weight[1:] + weight[:-1]))])   # playback position
+    ks = np.unique(np.interp(np.linspace(0, progress[-1], n_frames), progress, np.arange(N + 1))
+                   .round().astype(int))
     xi_b = np.concatenate([[0.0], ctrl.xi])                  # frame at each slice boundary
     t_b = np.arange(N + 1) * ctrl.dt
     xvec = np.linspace(-xmax, xmax, n_grid)

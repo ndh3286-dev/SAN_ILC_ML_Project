@@ -174,11 +174,19 @@ class MapFitter:
     measured values (same order as the y's in history, history = [(pulse, settings, y)]).
     The first call (one measurement) runs the global search (prior scan + ridge check);
     later calls warm-start from the previous fit.
+
+    rescan_chi2 : if a warm-started fit ends with chi^2/measurement above this value, the
+        model no longer explains the data, typically because an early fit (made when the
+        data could not tell two minima apart, e.g. the +/- flux mirror at a sweet spot)
+        sent the warm start into the wrong basin. The global search is then rerun on all
+        the data and the better fit is kept. None disables it. Same rule as the naive
+        fit's chi2_rescan.
     """
 
     def __init__(self, params: ParameterSet, predict, shots, n_scan=64, scan_starts=3,
                  ridge_check=True, ridge_step=0.25, ridge_max_dirs=2, max_starts=3,
-                 diff_step=0.05, max_nfev=60, seed=0, verbose=True, predict_jac=None):
+                 diff_step=0.05, max_nfev=60, seed=0, verbose=True, predict_jac=None,
+                 rescan_chi2=3.0):
         self.params, self.predict, self.shots = params, predict, shots
         # predict_jac(theta, history) -> (y, dy/dtheta): exact Jacobian (e.g. forward
         # sensitivities), used by the local fits and the posterior instead of differences
@@ -188,6 +196,7 @@ class MapFitter:
         self.ridge_max_dirs, self.max_starts = int(ridge_max_dirs), int(max_starts)
         self.diff_step, self.max_nfev = diff_step, max_nfev
         self.seed, self.verbose = seed, verbose
+        self.rescan_chi2 = rescan_chi2
         self.z = None
         self.results = []
 
@@ -230,26 +239,47 @@ class MapFitter:
                                     max_nfev=self.max_nfev, x_scale=1.0)
             return sol.x, 2 * sol.cost        # least_squares cost = 0.5 * sum r^2
 
-        z0 = np.zeros(len(self.params)) if self.z is None else self.z
-        starts = [("warm" if self.z is not None else "prior mean", z0, cost(z0))]
-        scanned = False
-        if self.z is None:
-            scanned = True
+        def global_starts():
+            """Prior scan + ridge check from the prior mean; the most promising starts."""
+            z_mean = np.zeros(len(self.params))
+            out = [("prior mean", z_mean, cost(z_mean))]
             if self.n_scan > 0:
-                sob = qmc.Sobol(d=len(self.params), scramble=True, seed=self.seed)
+                # first fit: the same points as before; rescans draw fresh ones
+                sob = qmc.Sobol(d=len(self.params), scramble=True,
+                                seed=self.seed if not self.results else np.random.default_rng([self.seed, len(self.results)]))
                 draws = norm.ppf(np.clip(sob.random(self.n_scan), 1e-6, 1 - 1e-6))
                 costs = np.array([cost(d) for d in draws])
                 for j in np.argsort(costs)[: self.scan_starts]:
-                    starts.append(("prior scan", draws[j], costs[j]))
+                    out.append(("prior scan", draws[j], costs[j]))
             if self.ridge_check:
-                starts += self._ridge_starts(cost, z0)
+                out += self._ridge_starts(cost, z_mean)
             # full fits only from the most promising starts (by their starting cost)
-            starts = sorted(starts, key=lambda s: s[2])[: self.max_starts]
-        minima = []
-        for label, zs, _ in starts:
-            zf, cf = solve(np.asarray(zs, float))
-            minima.append({"start": label, "z": zf.tolist(), "cost": cf,
-                           "theta": self.params.from_z(zf).tolist()})
+            return sorted(out, key=lambda s: s[2])[: self.max_starts]
+
+        def fit_from(starts):
+            found = []
+            for label, zs, _ in starts:
+                zf, cf = solve(np.asarray(zs, float))
+                found.append({"start": label, "z": zf.tolist(), "cost": cf,
+                              "theta": self.params.from_z(zf).tolist()})
+            return found
+
+        def chi2_per_meas(m):                     # data part of the cost only
+            z = np.asarray(m["z"])
+            return (m["cost"] - float(z @ z)) / len(y)
+
+        scanned, rescanned = False, False
+        if self.z is None:
+            scanned = True
+            minima = fit_from(global_starts())
+        else:
+            minima = fit_from([("warm", self.z, cost(self.z))])
+            if self.rescan_chi2 is not None and chi2_per_meas(minima[0]) > self.rescan_chi2:
+                if self.verbose:
+                    print(f"   MAP fit: warm start ends at chi2/meas {chi2_per_meas(minima[0]):.1f} "
+                          f"> {self.rescan_chi2}: rerunning the global search on all data")
+                scanned = rescanned = True
+                minima += fit_from(global_starts())
         best = min(minima, key=lambda m: m["cost"])
         z_hat = np.array(best["z"])
         self.z = z_hat
@@ -276,10 +306,11 @@ class MapFitter:
             minima=minima, scanned=scanned)
         self.results.append(res)
         if self.verbose:
-            print(f"   MAP fit: {len(minima)} start(s), {n_eval[0]} evaluations, {res.seconds:.0f}s, "
+            print(f"   MAP fit: {len(minima)} start(s){' (rescan, best: ' + best['start'] + ')' if rescanned else ''}, "
+                  f"{n_eval[0]} evaluations, {res.seconds:.0f}s, "
                   f"chi2/dof {res.chi2_per_dof:.2f}, effective parameters {res.effective_parameters:.2f}")
         info = {"theta_std": res.theta_sigma, "chi2_per_meas": chi2 / len(y), "scanned": scanned,
-                "fit": res}
+                "rescanned": rescanned, "fit": res}
         return res.theta, info
 
     # ------------------------------------------------------------------

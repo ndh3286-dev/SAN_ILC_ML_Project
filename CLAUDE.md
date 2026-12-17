@@ -1,26 +1,23 @@
-# Final-unitary control: SVD-ILC vs. reinforcement learning
+# Final-unitary control: model-based learning vs. reinforcement learning
 
 Two learners correct the same control pulse for the same unknown flux crosstalk on a simulated two-transmon device. This file explains how each one works and compares them.
 
-**Result:** the ILC is better on the device it is asked to fix. It reaches a final-map fidelity of 0.998 after 2 hardware pulses. The RL, a model-free contextual bandit set up as in Jaouadi & Ashhab, trains on 10^5 simulated devices. With PPO it then corrects the hardware in one pulse to 0.929 (median of 3 seeds), if it is told the crosstalk. SAC, the paper's best agent, reaches only 0.48 with the paper's settings.
+**Result:** fit-replan is better on the device it is asked to fix. It reaches a final-map fidelity of 0.998 after 2 hardware pulses. The RL, a model-free contextual bandit set up as in Jaouadi & Ashhab, trains on 10^5 simulated devices. With PPO it then corrects the hardware in one pulse to 0.929 (median of 3 seeds), if it is told the crosstalk. SAC, the paper's best agent, reaches only 0.48 with the paper's settings.
 
-The RL policy works for a whole distribution of devices at once. It does well near the nominal device (0.996 within 1σ) and poorly far from it (0.40 beyond 2σ). An error outside its training distribution (wrong `J`, flux offset) is not corrected; the ILC handles every such case better.
+If the hardware also has an error outside fit-replan's fit, the ranking depends on the error. With a flux offset, RL beats fit-replan, which stays near 0.4 for an offset on qubit 2. In the two flux-offset cases where it was tried, map-fit-replan beat both.
 
 ## Files
 
 | File | Role |
 |---|---|
 | `two_qubit_model.py` | Hamiltonian, controls, simulator |
-| `ilc.py` | SVD-ILC; the final-unitary loop is `run_final_unitary_ilc` |
-| `rl_control.py` | RL: batched simulator, cosine basis, contextual bandit, SAC and PPO agents, worker functions |
+| `ilc.py` | Simulator-side learners: `run_final_unitary_ilc` (fit-replan, map-fit-replan), `run_nominal_ilc` (ilc-nominal), `run_fitted_ilc` (ilc-fitted) |
+| `rl_control.py` | RL version: batched simulator, bandit environment, policy, PPO |
 | `Qutip_Sim_Final_Unitary_ILC.ipynb` | Original ILC study |
 | `Qutip_Sim_Final_Unitary_RL.ipynb` | RL version and the comparison reported here |
 | `data/rl_vs_ilc.npz` | Saved results behind the RL notebook's figures and tables |
-| `data/hidden_error_ilc.npz` | Cached ILC and MAP-fit ILC results for the hidden-error section |
-
-**Environment.** Run the notebooks in the project `.venv` (kernel "Python 3.10 (SAN_ILC .venv)"), which has everything in `requirements.txt`, including `qutip>=5` and CPU `torch`. The Windows Store Python cannot install torch because its package path exceeds the Windows path-length limit.
-
-**Runtime.** A full run of the RL notebook takes about 2 h 20 min with 5 parallel processes, nearly all of it RL training (4 agents of 10^5 episodes each). The hidden-error ILC runs are loaded from `data/hidden_error_ilc.npz`; set `RERUN_HIDDEN_ILC = True` to recompute them, which adds well over an hour.
+| `experiments_swap.py` | Batch runner for the four model-based methods (`data/swap/`) |
+| `Results_SWAP.ipynb` | Report figures: the four methods and RL |
 
 Units are ns, GHz, mA and pH throughout.
 
@@ -31,7 +28,24 @@ Units are ns, GHz, mA and pH throughout.
 - **Goal:** change the pulse so that the hardware's final unitary matches the nominal one, `U_TARGET`, for every computational input.
 - **Score:** final-map fidelity, $|\mathrm{Tr}(A^\dagger B)|^2 / (\mathrm{Tr}(A^\dagger A)\,\mathrm{Tr}(B^\dagger B))$ on the computational block. It is computed exactly, for logging only. Neither learner sees it.
 
-## How the ILC works
+Both learners describe corrections with SVD modes: $\Delta a = V_r c$, where $V_r$ holds the top $r$ right-singular vectors of $J_U = \partial U_T/\partial a$. The main comparison uses $r = 8$.
+
+## Method names
+
+The report compares four model-based methods and RL. Their names place them among standard robotics / ILC methods:
+
+| Name | Pulse update | Robotics / control analogue |
+|---|---|---|
+| `fit-replan` | fit 2 crosstalk terms, re-plan on the fitted model | grey-box system ID, then re-optimise (the "two-step" approach) |
+| `map-fit-replan` | same, MAP fit of 11 parameters with priors | same, with a Bayesian fit |
+| `ilc-nominal` | one step along the measured error, nominal model's Jacobian | classic model-based (plant-inversion) ILC |
+| `ilc-fitted` | same step, Jacobian of the fitted model | ILC with an identified learning matrix (qilc's `svd_fitted`) |
+
+The two ILC methods start from the nominal pulse and take one step per pulse from the measured error, a_{k+1} = a_k − γ V_r c with c fitted to e_k = y_meas − y_target. They track the nominal trajectory at every measured time (4 times × 2 states × 6 Paulis), which gives the step more data than the final time alone, at the cost of not optimizing the final-map fidelity directly. As in lecture-style ILC this is an inexact Newton step: the residual is the true one, only the Jacobian is approximate. The two re-plan methods use the hardware data only to fit the model, then optimize the final-map fidelity offline on it, so they converge to the optimum of the fitted model.
+
+Older runs named `ilc`, `map` and `nofit` are fit-replan, map-fit-replan and ilc-nominal.
+
+## How fit-replan works
 
 Each iteration of `run_final_unitary_ilc`:
 
@@ -84,53 +98,52 @@ The notebook shows each learner's final pulse and the populations from |00⟩ du
 
 PPO: 3 seeds. SAC: 1 seed. ILC: 5 seeds. "Pulses" counts pulses played on the hardware. All RL rows are one forward pass of the trained policy.
 
-| | Hardware pulses | Final fidelity, median [range] |
+| | fit-replan | RL |
 |---|---|---|
-| Nominal pulse | 0 | 0.037 |
-| SVD-ILC | 2 | 0.998 [0.998–0.998] |
-| SVD-ILC | 6 | 0.998 [0.998–0.998] |
-| PPO, true context | 1 | 0.929 [0.913–0.937] |
-| PPO, context = ILC fit after 1 pulse | 2 | 0.066 [0.047–0.115] |
-| PPO, context = ILC fit after 2 pulses | 3 | 0.929 [0.910–0.938] |
-| SAC, true context | 1 | 0.478 |
+| Final fidelity, median | 0.9982 | 0.9687 |
+| Final fidelity, range | 0.9981–0.9983 | 0.6754–0.9713 |
+| Pulses to reach 0.90 | 2 | 456 (4 of 5 seeds) |
+| Pulses to reach 0.965 | 2 | 736 (4 of 5 seeds) |
+| Shots to reach 0.965 | 96 thousand | 11.8 million (4 of 5 seeds) |
+| Pulses to reach 0.99 | 2 | never |
+| Simulation time per run | 163 s | 80 s |
 
-- **The ILC is more accurate and needs no prior knowledge.** It needs no training and estimates the crosstalk itself.
-- **The RL needs the crosstalk as an input.** With the true value, PPO corrects the hardware in one pulse to 0.93. If the context comes from the ILC's own measurements, one pulse is not enough because of the sign ambiguity above. After two pulses it matches the true context.
-- **Training cost:** 10^5 simulated devices per agent, with 2 simulated pulses each. On the hardware device, PPO reached 0.5 after about 17–25 thousand episodes, 0.8 after 28–43 thousand and 0.9 after 50–58 thousand. It then levelled off near 0.93 from about 75 thousand. Training took about 1 h 55 min per agent with 4 in parallel.
-- **The basis is not the limit.** The 0.99995 is an oracle ceiling, not an RL result: it is the best fidelity that any set of 120 cosine coefficients inside the action box can give on the hardware, found with exact hardware gradients. The agents reach 0.93 (PPO) and 0.48 (SAC), so their remaining error comes from the learning.
-- **SAC failed with the paper's settings.** Its actor runs to the edge of the action box, where the critic has no data. Held-out fidelity first fell from 0.64 to about 0.17 and had recovered to 0.77 by the end. PPO's clipped updates avoid this. The paper found the reverse ranking (SAC best, PPO worst).
-- **Nominal device** (context (0, 0)): PPO leaves the nominal pulse essentially unchanged (normalized average fidelity 0.998–1.001; values above 1 mean slightly less leakage than the target). SAC lowers it to 0.94.
+RL costs are medians over the seeds that got there. Simulation time does not measure learning efficiency: fit-replan spends its time on model fits and planning, and the RL code uses a faster batched simulator. On a real device, pulses and shots are the cost that matters.
+
+### Where the RL error comes from
+
+| Modes | fit-replan | RL | Best possible with the fixed modes |
+|---|---|---|---|
+| 4 | 0.9958 | 0.9493 | 0.9566 |
+| 8 | 0.9982 | 0.9676 | 0.9714 |
+| 16 | 0.9996 | 0.9663 | 0.9714 |
+| 32 | 0.9689 | 0.9885 | 0.9921 |
+
+This table is one seed per entry. The last column comes from a search with exact hardware gradients (`subspace_ceiling`). It is a local search, so the true limit could be slightly higher.
+
+- **The fixed modes are the main limit.** RL lands within 0.01 of the best its modes allow at every rank. The modes come from the wrong (offline) model, where `I2` barely affects the gate, so they contain almost no `I2` correction. fit-replan recomputes its modes on the fitted model and does correct `I2`.
+- **Shot noise is not the limit.** With an exact reward, RL at rank 8 reaches 0.9693, about the same.
+- **RL can get stuck.** Seed 4 settled at 0.68. A gradient search started from the nominal pulse stops at a similar fidelity, which suggests a local optimum.
+- **More modes help RL and hurt fit-replan at rank 32.** This is one seed, so treat it as a lead, not a finding.
 
 ### Ensemble of devices (paper Sec. VI.D)
 
 These are 100 new devices from the noise model, scored by normalized average fidelity, mean ± std.
 
-| | All 100 devices | First 10 devices |
-|---|---|---|
-| Nominal pulse | 0.591 ± 0.284 | 0.802 ± 0.242 |
-| PPO (3 seeds) | 0.818–0.829 ± ~0.25 | 0.896–0.905 ± ~0.22 |
-| SAC (1 seed) | 0.705 ± 0.293 | 0.846 ± 0.224 |
-| SVD-ILC, 3 pulses per device (1 seed) | | 0.997 ± 0.012 |
+| Pulse | Mean survival |
+|---|---|
+| Nominal | 0.178 |
+| State-conditioned RL | 0.958 |
+| Gate-task RL | 0.956 |
+| fit-replan | 0.989 |
 
-- **PPO's quality depends on distance from nominal.** For the best seed, mean fidelity is 0.996 for devices within 1σ of nominal (31 devices), 0.860 at 1–2σ (53) and 0.402 beyond 2σ (16). The nominal pulse gives 0.872, 0.505 and 0.331.
-- **The ILC handles each device separately.** It reached at least 0.967 on all 10 devices it was run on.
+Choosing a pulse per state gained almost nothing. The pulses picked for the four basis states all score about 0.97 as gates, so the network learned nearly the same correction for every input. That makes sense: crosstalk is a property of the device, not of the input state.
 
-### Imperfect context (paper Sec. VI.E)
+### An error fit-replan isn't told about
 
-Here the policy sees $(\delta m + \epsilon)/\sigma_m$ with $\epsilon \sim \mathcal N(0, \eta^2)$; the table gives the ensemble mean for the best seed.
+The hardware gets a second error on top of the 0.55 pH crosstalk. fit-replan still fits only the two crosstalk parameters. The RL policies get the true crosstalk (1, 1) as context, and their training never contained such an error; they are evaluated once, with no retraining. Entries are the final fidelity, median of 3 seeds with the range in brackets. SAC has 1 seed.
 
-| η/σ_m | 0 | 0.01 | 0.03 | 0.1 | 0.3 | 1 |
-|---|---|---|---|---|---|---|
-| PPO | 0.829 | 0.830 | 0.828 | 0.816 | 0.699 | 0.526 |
-| SAC | 0.705 | 0.704 | 0.699 | 0.680 | 0.631 | 0.501 |
-
-An estimate within 0.1σ (0.05 pH) costs little. With η = σ_m, PPO falls below the nominal pulse (0.591).
-
-### An error neither learner is told about
-
-The hardware gets a second error on top of the 0.55 pH crosstalk. The ILC still fits only the two crosstalk parameters. The RL policies get the true crosstalk (1, 1) as context, and their training never contained such an error; they are evaluated once, with no retraining. Entries are the final fidelity, median of 3 seeds with the range in brackets. SAC has 1 seed.
-
-| Hidden error | SVD-ILC | PPO | SAC | MAP-fit ILC (1 seed) |
+| Hidden error | fit-replan | PPO | SAC | map-fit-replan (1 seed) |
 |---|---|---|---|---|
 | `J` −20% | **0.941** (0.940–0.941) | 0.836 (0.820–0.842) | 0.457 | |
 | `J` −10% | **0.980** (0.979–0.980) | 0.890 (0.873–0.896) | 0.471 | |
@@ -141,17 +154,16 @@ The hardware gets a second error on top of the 0.55 pH crosstalk. The ILC still 
 | Qubit 2 offset −0.02 Φ₀ | **0.444** (0.443–0.445) | 0.057 (0.046–0.108) | 0.018 | |
 | Qubit 2 offset +0.02 Φ₀ | 0.397 (0.395–0.402) | 0.033 (0.017–0.061) | 0.020 | **0.967** |
 
-- **Wrong `J`:** the ILC still finds the right crosstalk (about 0.55), so it only loses what the wrong `J` costs. PPO's correction for the crosstalk still mostly applies.
-- **Flux offset:** the ILC explains the offset as crosstalk and fits wrong values, such as 1.58 and −0.58. It then plans on a wrong model and ends near 0.4 for qubit 2. The RL policy cannot adapt at all: it applies its crosstalk correction and the offset remains.
-- **The ILC can tell that something is wrong.** In these runs its misfit (chi2 per measurement, about 1 for a correct model) ended between 7 and 147. The RL gets no such signal.
-- **The MAP-fit ILC is the best remedy tried.** It fits 11 parameters with priors. It did not recover the true offsets (for qubit 2 it fitted 0.008 instead of 0.02), so a good pulse here does not mean a correct model.
-- **This reverses the earlier RL version.** That version trained directly on the hardware, so it adapted to any error and beat the standard ILC on the flux offsets. The paper's formulation trains offline on a modelled noise distribution and has no feedback from the device at deployment.
+- **Wrong `J`:** fit-replan still finds the right crosstalk (about 0.55), so it only loses what the wrong `J` costs.
+- **Flux offset:** fit-replan explains the offset as crosstalk and fits wrong values, such as 1.58 and −0.58. It then plans on a wrong model, and more iterations do not reliably help.
+- **fit-replan can tell that something is wrong.** In these runs its misfit (chi2 per measurement, about 1 for a correct model) ended between 7 and 147.
+- **RL can still get stuck.** One seed in three did so in three of the eight cases. RL also still needs thousands of pulses; the model-based methods use 6.
+- **map-fit-replan beat RL in both cases tried.** It fits 11 parameters with priors. It did not recover the true offsets (for qubit 2 it fitted 0.008 instead of 0.02), so a good pulse here does not mean a correct model.
 
 ## Limits of the comparison
 
-- **The two learners need different knowledge.** The ILC is told which parameters can be wrong. The RL is told their values (the context), and its training assumes the noise distribution. The main comparison favours the RL here, since it gets the true crosstalk.
-- **Costs are not directly comparable.** The ILC pays in hardware pulses on the device: 2 pulses, 96 thousand shots. The RL pays in simulated training, 10^5 devices, then needs 1 pulse per device plus a crosstalk estimate. Its training cost is shared by every device from the same distribution.
-- **RL was tuned lightly.** Scale, initial exploration and SAC's warm-up and entropy target came from about eight short trials with 1 seed each, judged by the hardware and held-out fidelity. PPO with lr 1e-3 collapsed. TD3 and DDPG were not tried.
-- **Few seeds:** 3 for PPO, 1 for SAC, and 1 for the ILC on the ensemble (10 devices). The hidden-error runs use 3 seeds, and only 1 for the MAP fit, which was tried on two of the eight errors.
-- **The rewards use exact fidelities, as in the paper.** `CrosstalkBandit(shots=...)` can instead estimate them from measured survival on random two-qubit stabilizer states (a 2-design, so the estimate is unbiased), but that was not run.
+- **The main comparison tells fit-replan what is wrong.** It fits exactly the two parameters that differ. The hidden-error section removes that advantage.
+- **The hidden-error runs are few.** They use 3 seeds, and only 1 for the MAP fit, which was tried on two of the eight errors.
+- **The measurements differ.** The model-based methods use Pauli expectations at several times; RL uses survival probabilities at the final time. Shot counts are comparable, but the data are not identical.
+- **RL was tuned lightly.** Batch size and learning rate came from a sweep of five settings, with one or two seeds each, judged by the true fidelity. A learning rate of 3e-3 was unstable. Other algorithms such as SAC might need fewer pulses, but with the same modes they face the same limit.
 - **Everything is simulated**, without decoherence or drift.

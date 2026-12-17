@@ -1,0 +1,21 @@
+iter 0: hardware final-map fidelity 0.03675
+   measured rms error vs target 0.4786
+iter 1: hardware final-map fidelity 0.03558
+   measured rms error vs target 0.4581
+iter 2: hardware final-map fidelity 0.00826
+   measured rms error vs target 0.4771
+iter 3: hardware final-map fidelity 0.02537
+   measured rms error vs target 0.4507
+iter 4: hardware final-map fidelity 0.00485
+   measured rms error vs target 0.4392
+iter 5: hardware final-map fidelity 0.01074
+   measured rms error vs target 0.4507
+iter 6: hardware final-map fidelity 0.00245
+   measured rms error vs target 0.4538
+iter 7: hardware final-map fidelity 0.01458
+   measured rms error vs target 0.4349
+iter 8: hardware final-map fidelity 0.00207
+   measured rms error vs target 0.4534
+iter 9: hardware final-map fidelity 0.00470
+   measured rms error vs target 0.4606
+iter 10: hardware final-map fidelity 0.00751

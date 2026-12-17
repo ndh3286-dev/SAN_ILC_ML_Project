@@ -1,0 +1,21 @@
+iter 0: hardware final-map fidelity 0.02824  theta [0.05 0.05]
+   measured rms error vs target 0.4947 | fit chi2/meas 3.84 (grid scan) | held-out chi2/meas 1748.47
+iter 1: hardware final-map fidelity 0.13792  theta [-0.4616  0.7288]
+   measured rms error vs target 0.6303 | fit chi2/meas 6.94 (grid scan) | held-out chi2/meas 346.60
+iter 2: hardware final-map fidelity 0.02113  theta [0.5559 0.5492]
+   measured rms error vs target 0.5840 | fit chi2/meas 7.17 (grid scan) | held-out chi2/meas 7.89
+iter 3: hardware final-map fidelity 0.04056  theta [0.5566 0.5393]
+   measured rms error vs target 0.7841 | fit chi2/meas 6.07 (grid scan) | held-out chi2/meas 4.41
+iter 4: hardware final-map fidelity 0.26453  theta [0.5529 0.5478]
+   measured rms error vs target 0.7230 | fit chi2/meas 5.21 (grid scan) | held-out chi2/meas 1.95
+iter 5: hardware final-map fidelity 0.11609  theta [0.5519 0.5455]
+   measured rms error vs target 0.6161 | fit chi2/meas 5.69 (grid scan) | held-out chi2/meas 8.25
+iter 6: hardware final-map fidelity 0.04580  theta [0.5518 0.5476]
+   measured rms error vs target 0.6192 | fit chi2/meas 5.89 (grid scan) | held-out chi2/meas 7.09
+iter 7: hardware final-map fidelity 0.02908  theta [0.5517 0.5477]
+   measured rms error vs target 0.7306 | fit chi2/meas 5.44 (grid scan) | held-out chi2/meas 2.31
+iter 8: hardware final-map fidelity 0.05132  theta [0.5518 0.5485]
+   measured rms error vs target 0.6935 | fit chi2/meas 5.17 (grid scan) | held-out chi2/meas 2.99
+iter 9: hardware final-map fidelity 0.16443  theta [0.5518 0.5489]
+   measured rms error vs target 0.6569 | fit chi2/meas 4.91 (grid scan) | held-out chi2/meas 2.54
+iter 10: hardware final-map fidelity 0.15240  theta [0.5517 0.549 ]

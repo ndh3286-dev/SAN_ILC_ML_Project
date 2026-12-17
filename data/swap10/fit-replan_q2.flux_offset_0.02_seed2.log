@@ -1,0 +1,21 @@
+iter 0: hardware final-map fidelity 0.29949  theta [0.05 0.05]
+   fit chi2/meas 27.01 (grid scan) | planned model fidelity 0.29631 -> 0.83869 in 20 steps
+iter 1: hardware final-map fidelity 0.16755  theta [1.2346 0.5649]
+   fit chi2/meas 4.26 (grid scan) | planned model fidelity 0.43966 -> 0.97100 in 20 steps
+iter 2: hardware final-map fidelity 0.39275  theta [0.7626 0.5522]
+   fit chi2/meas 12.61 (grid scan) | planned model fidelity 0.43803 -> 0.97079 in 20 steps
+iter 3: hardware final-map fidelity 0.39455  theta [0.7668 0.5775]
+   fit chi2/meas 15.16 (grid scan) | planned model fidelity 0.43627 -> 0.97144 in 20 steps
+iter 4: hardware final-map fidelity 0.39554  theta [0.7693 0.5917]
+   fit chi2/meas 16.73 (grid scan) | planned model fidelity 0.43509 -> 0.97151 in 20 steps
+iter 5: hardware final-map fidelity 0.39624  theta [0.771  0.6034]
+   fit chi2/meas 17.56 (grid scan) | planned model fidelity 0.43390 -> 0.97135 in 20 steps
+iter 6: hardware final-map fidelity 0.39651  theta [0.7723 0.6106]
+   fit chi2/meas 17.76 (grid scan) | planned model fidelity 0.43305 -> 0.97109 in 20 steps
+iter 7: hardware final-map fidelity 0.39662  theta [0.7732 0.6151]
+   fit chi2/meas 18.17 (grid scan) | planned model fidelity 0.43261 -> 0.97076 in 20 steps
+iter 8: hardware final-map fidelity 0.39698  theta [0.7738 0.6207]
+   fit chi2/meas 18.35 (grid scan) | planned model fidelity 0.43262 -> 0.97074 in 20 steps
+iter 9: hardware final-map fidelity 0.39740  theta [0.774  0.6241]
+   fit chi2/meas 18.82 (grid scan) | planned model fidelity 0.43247 -> 0.97035 in 20 steps
+iter 10: hardware final-map fidelity 0.39749  theta [0.7743 0.6283]

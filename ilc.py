@@ -741,6 +741,11 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
         y_meas, _ = ilc.simulate_rollout(c_k, model=hardware_model, substeps=substeps,
                                          shots=shots, rng=rng, times=pos)
         hist.append((c_k, pos, y_meas))
+        log.setdefault("measured", []).append((ctrl_to_array(c_k), np.asarray(pos), y_meas))
+        # held-out check: how well the current fitted model predicted this new batch
+        w_new = shots / np.maximum(1 - y_meas ** 2, 1 / shots)
+        y_prev, _ = ilc.simulate_rollout(c_k, model=with_parameters(base_params, fit_names, theta), times=pos)
+        log.setdefault("chi2_pred", []).append(float(np.mean(w_new * (y_meas - y_prev) ** 2)))
         if fitter is not None:
             theta, info = fitter(hist, theta)
             fit_model = with_parameters(base_params, fit_names, theta)
@@ -765,4 +770,186 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
 
         # 3. next measurement times: most informative about theta at the new pulse
         pos = pick_times(c_k, fit_model, theta)
+    return c_k, log
+
+
+def _ilc_step(ilc: SVDILC, c_k, J, y_mod, y_target, y_meas, pos, r_rank, reg, gain, track):
+    """One ILC step a_{k+1} = a_k - gain * V_r c along the measured error e = y_meas - y_target.
+
+    J, y_mod : trajectory Jacobian and prediction of the model used for the step, at c_k.
+    track    : "trajectory" - track the nominal trajectory at every measured time (tracking
+                              ILC). The modes are the SVD of the Jacobian over all
+                              checkpoints; their coefficients are fitted to the measured rows.
+               "final"      - only the final-time rows enter the step (terminal cost only),
+                              with the SVD of the final-time rows.
+    Returns the next Controls.
+    """
+    rows = ilc.rows_for_times(pos)
+    if track == "trajectory":
+        V_r, U_r, S_r = ilc.compute_svd_basis(J, r_rank)
+        # update_pulse forms e = y_real - y_nom[rows]; pass y_meas - (y_target - y_mod)[rows]
+        # so that e = y_meas - y_target
+        c_next, _, _ = ilc.update_pulse(c_k, y_meas - (y_target - y_mod)[rows], y_mod, V_r, U_r, S_r,
+                                        rows=rows, reg_lambda=reg, gain=gain)
+        return c_next
+    if track != "final":
+        raise ValueError(f"unknown track {track!r}")
+    keep = np.isin(rows, ilc.rows_for_times([ilc.N_checkpoints - 1]))
+    if not keep.any():
+        raise ValueError('track="final" needs the final time measured (required_times=[-1])')
+    rows, y_meas = rows[keep], y_meas[keep]
+    V_r, U_r, S_r = ilc.compute_svd_basis(J[rows], r_rank)
+    c_next, _, _ = ilc.update_pulse(c_k, y_meas - (y_target - y_mod)[rows], y_mod[rows], V_r, U_r, S_r,
+                                    reg_lambda=reg, gain=gain)
+    return c_next
+
+
+# --------------------------------------------------------------------------- #
+# Baseline: model-based ILC with the nominal model and no parameter fit
+# --------------------------------------------------------------------------- #
+def run_nominal_ilc(ilc: SVDILC, ctrl0: Controls, U_target, hardware_model: TwoQubitModel,
+                    n_iter=6, r_rank=8, n_times=4, required_times=None, shots=1000, substeps=4,
+                    gain=1.0, reg=1e-3, seed=0, verbose=True, track="trajectory"):
+    """Classic SVD-ILC baseline: correct the pulse from the measured error, using the
+    nominal (unfitted) model's Jacobian. No parameters are learned.
+
+    Each iteration: measure the hardware at n_times checkpoints (Fisher-chosen from the
+    nominal model's error modes, plus required_times), compute the error against the
+    nominal pulse's trajectory in the nominal model, and step
+        a <- a - gain * V_r c,   c = argmin ||U_r[rows] S_r c - e||^2 + reg^2 ||c||^2
+    with the rank-r SVD of the nominal model's trajectory Jacobian at the current pulse.
+    Answers: does the improvement need the fitted model, or does measured error plus
+    the nominal model already get there? Same budget per iteration as
+    run_final_unitary_ilc. ilc.model must be the nominal model. Returns (Controls, log).
+
+    track : "trajectory" (default) tracks the nominal trajectory at every measured time,
+            i.e. the lecture's cost with Q on each measured time. "final" steps on the
+            final-time error only (Q = 0 at intermediate times).
+    """
+    rng = np.random.default_rng(seed)
+    comp = ilc.model.computational_indices()
+    T = U_target.full() if isinstance(U_target, qt.Qobj) else np.asarray(U_target)
+    T = T[:, comp] if T.shape[1] != len(comp) else T
+    y_target, _ = ilc.simulate_rollout(ctrl0)
+    log = {"F_hw": [], "theta": [], "times": [], "measured": [], "rms_meas": [], "fit_names": []}
+    c_k = ctrl0
+    for it in range(n_iter + 1):
+        F_hw = ilc.final_fidelity(c_k, T, model=hardware_model)
+        log["F_hw"].append(F_hw)
+        log["theta"].append(np.zeros(0))
+        if verbose:
+            print(f"iter {it}: hardware final-map fidelity {F_hw:.5f}")
+        if it == n_iter:
+            break
+        J, y_nom = ilc.compute_jacobian(c_k)                    # nominal model at the current pulse
+        V_r, U_r, S_r = ilc.compute_svd_basis(J, r_rank)
+        pos, _ = ilc.select_measurement_times(U_r, n_times, y_nom=y_nom, shots=shots, required=required_times)
+        y_meas, _ = ilc.simulate_rollout(c_k, model=hardware_model, substeps=substeps,
+                                         shots=shots, rng=rng, times=pos)
+        log["times"].append(ilc.checkpoints[pos] * ctrl0.dt)
+        log["measured"].append((ctrl_to_array(c_k), np.asarray(pos), y_meas))
+        rows = ilc.rows_for_times(pos)
+        log["rms_meas"].append(float(np.sqrt(np.mean((y_meas - y_target[rows]) ** 2))))
+        c_k = _ilc_step(ilc, c_k, J, y_nom, y_target, y_meas, pos, r_rank, reg, gain, track)
+        if verbose:
+            print(f"   measured rms error vs target {log['rms_meas'][-1]:.4f}")
+    return c_k, log
+
+
+# --------------------------------------------------------------------------- #
+# ILC with a fitted learning matrix (qilc's `svd_fitted`)
+# --------------------------------------------------------------------------- #
+def run_fitted_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: SystemParams,
+                   hardware_model: TwoQubitModel, fit_names, scan=None, prior_std=None,
+                   n_iter=6, r_rank=8, n_times=4, required_times=None, shots=1000, substeps=4,
+                   gain=1.0, reg=1e-3, seed=0, verbose=True, fitter=None, track="trajectory"):
+    """ILC step driven by the measured error, with the learning matrix taken from a
+    model fitted to all data so far ("ilc-fitted"; qilc's `svd_fitted`).
+
+    Same update as run_nominal_ilc ("ilc-nominal"),
+        e_k     = y_meas(a_k) - y_target          (measured rows only)
+        a_{k+1} = a_k - gain * V_r c,   c = argmin ||U_r[rows] S_r c - e_k||^2 + reg^2 ||c||^2,
+    where J = U S V^T is the Jacobian at the current pulse a_k, but of the fitted model
+    rather than the nominal one. y_target is the nominal pulse's trajectory in the
+    nominal model. With track="trajectory" (default) every measured time enters the step;
+    "final" uses the final-time rows only.
+
+    In inexact-Newton terms the residual e_k is the true one, measured on the hardware,
+    and only the Jacobian is approximate; the fit makes that approximation better.
+    The fixed point is zero measured error, so error the fitted model cannot represent
+    is still corrected (unlike run_final_unitary_ilc, which plans on the fitted model).
+
+    Each iteration k:
+      1. measurement times: D-optimal from the error modes U_r of the current model's
+         Jacobian at a_k (as in run_nominal_ilc), plus required_times;
+      2. measure the hardware; held-out check of the current model on the new data;
+      3. refit theta on all data (Gauss-Newton as in run_final_unitary_ilc, or `fitter`);
+      4. relinearize the fitted model at a_k and take the ILC step.
+    ilc.model must be the nominal model on entry; it is restored on return.
+    Returns (final Controls, log).
+    """
+    rng = np.random.default_rng(seed)
+    comp = ilc.model.computational_indices()
+    T = U_target.full() if isinstance(U_target, qt.Qobj) else np.asarray(U_target)
+    T = T[:, comp] if T.shape[1] != len(comp) else T
+    model_nom = ilc.model
+    y_target, _ = ilc.simulate_rollout(ctrl0)
+    if fitter is not None:
+        fit_names = fitter.names
+        theta_nom = np.asarray(fitter.params.nominal, float)
+    else:
+        theta_nom = np.array([get_param(base_params, n) for n in fit_names])
+    theta = theta_nom.copy()
+    log = {"F_hw": [], "F_model": [], "theta": [], "theta_std": [], "chi2": [], "chi2_pred": [],
+           "times": [], "measured": [], "rms_meas": [], "fit_names": list(fit_names)}
+    c_k = ctrl0
+    try:
+        for it in range(n_iter + 1):
+            F_hw = ilc.final_fidelity(c_k, T, model=hardware_model)   # truth, for the log only
+            log["F_hw"].append(F_hw)
+            log["theta"].append(theta.copy())
+            if verbose:
+                print(f"iter {it}: hardware final-map fidelity {F_hw:.5f}  theta {np.round(theta, 4)}")
+            if it == n_iter:
+                break
+
+            # 1. measurement times from the current model's error modes at a_k
+            J, y_mod = ilc.compute_jacobian(c_k)
+            V_r, U_r, S_r = ilc.compute_svd_basis(J, r_rank)
+            pos, _ = ilc.select_measurement_times(U_r, n_times, y_nom=y_mod, shots=shots,
+                                                  required=required_times)
+            # 2. measure; held-out check of the current model on this batch
+            y_meas, _ = ilc.simulate_rollout(c_k, model=hardware_model, substeps=substeps,
+                                             shots=shots, rng=rng, times=pos)
+            rows = ilc.rows_for_times(pos)
+            log["times"].append(ilc.checkpoints[pos] * ctrl0.dt)
+            log["measured"].append((ctrl_to_array(c_k), np.asarray(pos), y_meas))
+            log["rms_meas"].append(float(np.sqrt(np.mean((y_meas - y_target[rows]) ** 2))))
+            w_new = shots / np.maximum(1 - y_meas ** 2, 1 / shots)
+            log["chi2_pred"].append(float(np.mean(w_new * (y_meas - y_mod[rows]) ** 2)))
+
+            # 3. refit on all data so far
+            hist = [(array_to_ctrl(a, ctrl0.dt), p, y) for a, p, y in log["measured"]]
+            if fitter is not None:
+                theta, info = fitter(hist, theta)
+                fit_model = with_parameters(base_params, fit_names, theta)
+            else:
+                theta, fit_model, info = ilc.fit_parameters(base_params, fit_names, theta, hist,
+                                                            shots=shots, prior=theta_nom,
+                                                            prior_std=prior_std, scan=scan)
+            log["theta_std"].append(info["theta_std"])
+            log["chi2"].append(info["chi2_per_meas"])
+            log.setdefault("fits", []).append(info.get("fit"))
+
+            # 4. relinearize the fitted model at a_k; step with the measured error
+            ilc.model = fit_model
+            J, y_mod = ilc.compute_jacobian(c_k)
+            c_k = _ilc_step(ilc, c_k, J, y_mod, y_target, y_meas, pos, r_rank, reg, gain, track)
+            log["F_model"].append(ilc.final_fidelity(c_k, T, model=fit_model))
+            if verbose:
+                print(f"   measured rms error vs target {log['rms_meas'][-1]:.4f} | fit chi2/meas "
+                      f"{info['chi2_per_meas']:.2f}" + (" (grid scan)" if info.get("scanned") else "")
+                      + f" | held-out chi2/meas {log['chi2_pred'][-1]:.2f}")
+    finally:
+        ilc.model = model_nom
     return c_k, log

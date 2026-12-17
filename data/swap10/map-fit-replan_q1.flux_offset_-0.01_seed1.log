@@ -1,0 +1,42 @@
+iter 0: hardware final-map fidelity 0.18505  theta [ 2.    2.    0.05  0.05  0.01  6.    5.6  -0.2  -0.21  0.    0.  ]
+   MAP fit: 5 start(s), 4542 evaluations, 144s, chi2/dof 0.89, effective parameters 5.77
+   fit chi2/meas 0.78 (grid scan) | planned model fidelity 0.17946 -> 0.95808 in 20 steps
+iter 1: hardware final-map fidelity 0.01338  theta [ 2.0096  1.9943  0.0585 -0.5704  0.0101  6.0001  5.6001 -0.1972 -0.2099
+ -0.0116  0.0087]
+   MAP fit: warm start ends at chi2/meas 123.9 > 3.0: rerunning the global search on all data
+   MAP fit: 6 start(s) (rescan, best: prior scan), 7550 evaluations, 526s, chi2/dof 0.83, effective parameters 8.83
+   fit chi2/meas 0.76 (grid scan) | planned model fidelity 0.18691 -> 0.94534 in 20 steps
+iter 2: hardware final-map fidelity 0.94921  theta [ 2.0000e+00  2.0028e+00  5.5710e-01  5.5390e-01  9.8000e-03  6.0000e+00
+  5.6000e+00 -1.9660e-01 -2.1030e-01 -1.0000e-02 -3.0000e-04]
+   MAP fit: 1 start(s), 95 evaluations, 10s, chi2/dof 0.88, effective parameters 9.06
+   fit chi2/meas 0.82 | planned model fidelity 0.18714 -> 0.96116 in 20 steps
+iter 3: hardware final-map fidelity 0.95982  theta [ 2.0009e+00  2.0220e+00  5.5940e-01  5.4610e-01  1.0000e-02  6.0000e+00
+  5.5999e+00 -1.9750e-01 -2.0850e-01 -1.0000e-02  3.0000e-04]
+   MAP fit: 1 start(s), 72 evaluations, 11s, chi2/dof 0.84, effective parameters 9.17
+   fit chi2/meas 0.80 | planned model fidelity 0.18791 -> 0.95102 in 20 steps
+iter 4: hardware final-map fidelity 0.94849  theta [ 2.0013e+00  2.0316e+00  5.5710e-01  5.4270e-01  1.0000e-02  6.0002e+00
+  5.6001e+00 -1.9770e-01 -2.0980e-01 -1.0100e-02  6.0000e-04]
+   MAP fit: 1 start(s), 183 evaluations, 34s, chi2/dof 0.87, effective parameters 9.21
+   fit chi2/meas 0.84 | planned model fidelity 0.18642 -> 0.94848 in 20 steps
+iter 5: hardware final-map fidelity 0.94723  theta [ 2.0012e+00  2.0302e+00  5.5520e-01  5.3950e-01  1.0000e-02  5.9997e+00
+  5.5996e+00 -1.9840e-01 -2.0930e-01 -1.0100e-02  8.0000e-04]
+   MAP fit: 1 start(s), 62 evaluations, 14s, chi2/dof 0.90, effective parameters 9.30
+   fit chi2/meas 0.87 | planned model fidelity 0.18559 -> 0.95060 in 20 steps
+iter 6: hardware final-map fidelity 0.94726  theta [ 2.0012e+00  2.0341e+00  5.5560e-01  5.3810e-01  1.0000e-02  6.0007e+00
+  5.6006e+00 -1.9970e-01 -2.1130e-01 -1.0100e-02  1.0000e-03]
+   MAP fit: 1 start(s), 631 evaluations, 165s, chi2/dof 0.91, effective parameters 9.31
+   fit chi2/meas 0.89 | planned model fidelity 0.18564 -> 0.95318 in 20 steps
+iter 7: hardware final-map fidelity 0.95029  theta [ 2.0010e+00  2.0328e+00  5.5480e-01  5.3930e-01  1.0000e-02  6.0001e+00
+  5.6000e+00 -1.9980e-01 -2.0990e-01 -1.0000e-02  8.0000e-04]
+   MAP fit: 1 start(s), 223 evaluations, 66s, chi2/dof 0.97, effective parameters 9.34
+   fit chi2/meas 0.94 | planned model fidelity 0.18543 -> 0.95127 in 20 steps
+iter 8: hardware final-map fidelity 0.94886  theta [ 2.0001e+00  2.0274e+00  5.5400e-01  5.4210e-01  1.0000e-02  6.0002e+00
+  5.6001e+00 -1.9980e-01 -2.0990e-01 -1.0000e-02  6.0000e-04]
+   MAP fit: 1 start(s), 180 evaluations, 61s, chi2/dof 1.03, effective parameters 9.37
+   fit chi2/meas 1.01 | planned model fidelity 0.18518 -> 0.95855 in 20 steps
+iter 9: hardware final-map fidelity 0.95626  theta [ 2.0004e+00  2.0266e+00  5.5470e-01  5.4260e-01  1.0000e-02  6.0001e+00
+  5.6000e+00 -2.0070e-01 -2.1000e-01 -1.0000e-02  6.0000e-04]
+   MAP fit: 1 start(s), 84 evaluations, 31s, chi2/dof 1.02, effective parameters 9.39
+   fit chi2/meas 1.00 | planned model fidelity 0.18459 -> 0.95932 in 20 steps
+iter 10: hardware final-map fidelity 0.95777  theta [ 2.0004e+00  2.0234e+00  5.5430e-01  5.4270e-01  1.0000e-02  6.0001e+00
+  5.6000e+00 -2.0110e-01 -2.0890e-01 -1.0000e-02  6.0000e-04]
