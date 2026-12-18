@@ -1,0 +1,3 @@
+2 runs -> data/swap_ilc_unmod/  (2 workers)
+[1/2   10.0 min] ilc-fitted_drive_scale_0.8_seed0: F_hw 0.0286 -> 0.0529 in 10.0 min
+[2/2   10.1 min] ilc-fitted_flux_lowpass_0.5_seed0: F_hw 0.1985 -> 0.0475 in 10.1 min

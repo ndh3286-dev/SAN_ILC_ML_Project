@@ -1,0 +1,5 @@
+4 runs -> data/swap10_unmod/  (4 workers)
+[1/4    2.5 min] fit-replan_drive_scale_0.8_seed0: F_hw 0.0286 -> 0.9090 in 2.5 min
+[2/4    2.6 min] fit-replan_flux_lowpass_0.5_seed0: F_hw 0.1985 -> 0.4803 in 2.5 min
+[3/4   21.2 min] map-fit-replan_drive_scale_0.8_seed0: F_hw 0.0286 -> 0.7646 in 21.2 min
+[4/4   27.0 min] map-fit-replan_flux_lowpass_0.5_seed0: F_hw 0.1985 -> 0.8003 in 27.0 min

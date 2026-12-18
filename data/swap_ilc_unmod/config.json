@@ -1,0 +1,139 @@
+{
+ "nominal": {
+  "q1": {
+   "f_max": 6.0,
+   "alpha": -0.2
+  },
+  "q2": {
+   "f_max": 5.6,
+   "alpha": -0.21
+  },
+  "J": 0.01,
+  "M": [
+   [
+    2.0,
+    0.05
+   ],
+   [
+    0.05,
+    2.0
+   ]
+  ],
+  "I_idle": [
+   0.0,
+   0.0
+  ],
+  "n_levels": 3
+ },
+ "hardware_M": [
+  [
+   2.0,
+   0.55
+  ],
+  [
+   0.55,
+   2.0
+  ]
+ ],
+ "dt": 0.02,
+ "t_edge": 5.0,
+ "t_pi": 20.0,
+ "checkpoint_every": 25,
+ "shots": 1000,
+ "n_times": 4,
+ "substeps": 4,
+ "n_iter": 50,
+ "r_rank": 8,
+ "n_plan_steps": 20,
+ "anchor": 0.01,
+ "fit": [
+  "M[1,0]",
+  "M[0,1]"
+ ],
+ "prior_std": [
+  1.0,
+  1.0
+ ],
+ "scan_lo_hi": [
+  -1.0,
+  1.5
+ ],
+ "map_priors": [
+  [
+   "M[0,0]",
+   {
+    "sigma_rel": 0.05
+   }
+  ],
+  [
+   "M[1,1]",
+   {
+    "sigma_rel": 0.05
+   }
+  ],
+  [
+   "M[0,1]",
+   {
+    "sigma": 0.5
+   }
+  ],
+  [
+   "M[1,0]",
+   {
+    "sigma": 0.5
+   }
+  ],
+  [
+   "J",
+   {
+    "sigma_rel": 0.05
+   }
+  ],
+  [
+   "q1.f_max",
+   {
+    "sigma": 0.005
+   }
+  ],
+  [
+   "q2.f_max",
+   {
+    "sigma": 0.005
+   }
+  ],
+  [
+   "q1.alpha",
+   {
+    "sigma": 0.005
+   }
+  ],
+  [
+   "q2.alpha",
+   {
+    "sigma": 0.005
+   }
+  ],
+  [
+   "q1.flux_offset",
+   {
+    "sigma": 0.005
+   }
+  ],
+  [
+   "q2.flux_offset",
+   {
+    "sigma": 0.005
+   }
+  ]
+ ],
+ "map_search": {
+  "n_scan": 256,
+  "scan_starts": 5,
+  "max_starts": 5,
+  "max_nfev": 300
+ },
+ "ilc_gain": 0.3,
+ "ilc_track": "final",
+ "rescan_until": 3,
+ "fit_until": 5
+}

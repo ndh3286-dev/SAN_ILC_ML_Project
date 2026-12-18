@@ -61,6 +61,16 @@ def embedded_paulis(model: TwoQubitModel) -> dict:
     return out
 
 
+def embedded_correlators(model: TwoQubitModel) -> dict:
+    """Two-qubit Pauli correlators P1 (x) P2, P in {X, Y, Z}, on the {0,1} subspace (zero on |2>)."""
+    n = model.p.n_levels
+    b0, b1 = qt.basis(n, 0), qt.basis(n, 1)
+    P = {"X": b0 * b1.dag() + b1 * b0.dag(),
+         "Y": -1j * b0 * b1.dag() + 1j * b1 * b0.dag(),
+         "Z": b0.proj() - b1.proj()}
+    return {f"{a}{b}": qt.tensor(P[a], P[b]) for a in P for b in P}
+
+
 def product_state(model: TwoQubitModel, s1: str, s2: str) -> qt.Qobj:
     """Product state from labels in {'0', '1', '+', '-', '+i', '-i'}."""
     n = model.p.n_levels
@@ -683,7 +693,8 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
                           hardware_model: TwoQubitModel, fit_names, scan=None, prior_std=None,
                           n_iter=8, r_rank=8, n_plan_steps=10, anchor=1e-2, reg=1e-3, gain=1.0,
                           warm_start=False, n_times=4, required_times=None, shots=1000,
-                          substeps=4, seed=0, verbose=True, fitter=None):
+                          substeps=4, seed=0, verbose=True, fitter=None, chi2_rescan=3.0,
+                          rescan_until=None, fit_until=None):
     """Hardware loop: measure -> fit theta -> plan for the final unitary on the fitted model.
 
     fitter : optional replacement for the built-in Gauss-Newton fit, e.g. a
@@ -702,6 +713,12 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
                  planned on earlier, wrong models are not carried over; True plans from
                  the current pulse (cheaper, but can stall on a plateau left by a wrong model).
     anchor     : pull toward ctrl0 during planning (0 = none).
+    chi2_rescan: a warm-started fit that ends above this chi2/meas reruns the global search
+                 (grid scan, or a MapFitter's multi-start search); None = never.
+    rescan_until: allow those reruns only on iterations < rescan_until (None = always). Early
+                 reruns resolve mirror minima cheaply; later ones mostly chase unmodeled error.
+    fit_until  : refit (and re-plan) only on iterations < fit_until; later iterations keep
+                 the last model and pulse and only measure (None = every iteration).
     Returns (final Controls, log). Hardware truth is used only for the log.
     """
     rng = np.random.default_rng(seed)
@@ -746,12 +763,23 @@ def run_final_unitary_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: S
         w_new = shots / np.maximum(1 - y_meas ** 2, 1 / shots)
         y_prev, _ = ilc.simulate_rollout(c_k, model=with_parameters(base_params, fit_names, theta), times=pos)
         log.setdefault("chi2_pred", []).append(float(np.mean(w_new * (y_meas - y_prev) ** 2)))
+        if fit_until is not None and it >= fit_until:
+            # model frozen: re-planning on it would return the same pulse, so keep everything
+            for k in ("theta_std", "chi2", "F_model"):
+                log[k].append(log[k][-1])
+            log["fits"].append(log["fits"][-1])
+            if verbose:
+                print(f"   model frozen (fit_until={fit_until}): pulse unchanged")
+            continue
+        rescan_ok = chi2_rescan is not None and (rescan_until is None or it < rescan_until)
         if fitter is not None:
+            fitter.rescan_chi2 = chi2_rescan if rescan_ok else None
             theta, info = fitter(hist, theta)
             fit_model = with_parameters(base_params, fit_names, theta)
         else:
             theta, fit_model, info = ilc.fit_parameters(base_params, fit_names, theta, hist, shots=shots,
-                                                        prior=theta_nom, prior_std=prior_std, scan=scan)
+                                                        prior=theta_nom, prior_std=prior_std, scan=scan,
+                                                        chi2_rescan=chi2_rescan if rescan_ok else np.inf)
         log["theta_std"].append(info["theta_std"])
         log["chi2"].append(info["chi2_per_meas"])
         log.setdefault("fits", []).append(info.get("fit"))
@@ -862,7 +890,8 @@ def run_nominal_ilc(ilc: SVDILC, ctrl0: Controls, U_target, hardware_model: TwoQ
 def run_fitted_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: SystemParams,
                    hardware_model: TwoQubitModel, fit_names, scan=None, prior_std=None,
                    n_iter=6, r_rank=8, n_times=4, required_times=None, shots=1000, substeps=4,
-                   gain=1.0, reg=1e-3, seed=0, verbose=True, fitter=None, track="trajectory"):
+                   gain=1.0, reg=1e-3, seed=0, verbose=True, fitter=None, track="trajectory",
+                   chi2_rescan=3.0, rescan_until=None, fit_until=None):
     """ILC step driven by the measured error, with the learning matrix taken from a
     model fitted to all data so far ("ilc-fitted"; qilc's `svd_fitted`).
 
@@ -885,6 +914,12 @@ def run_fitted_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: SystemPa
       2. measure the hardware; held-out check of the current model on the new data;
       3. refit theta on all data (Gauss-Newton as in run_final_unitary_ilc, or `fitter`);
       4. relinearize the fitted model at a_k and take the ILC step.
+    chi2_rescan: a warm-started fit that ends above this chi2/meas reruns the global search
+                 (grid scan, or a MapFitter's multi-start search); None = never.
+    rescan_until: allow those reruns only on iterations < rescan_until (None = always). Early
+                 reruns resolve mirror minima cheaply; later ones mostly chase unmodeled error.
+    fit_until  : refit only on iterations < fit_until; later steps keep the last fitted model
+                 (None = refit every iteration). The ILC step itself still runs every iteration.
     ilc.model must be the nominal model on entry; it is restored on return.
     Returns (final Controls, log).
     """
@@ -929,17 +964,26 @@ def run_fitted_ilc(ilc: SVDILC, ctrl0: Controls, U_target, base_params: SystemPa
             log["chi2_pred"].append(float(np.mean(w_new * (y_meas - y_mod[rows]) ** 2)))
 
             # 3. refit on all data so far
-            hist = [(array_to_ctrl(a, ctrl0.dt), p, y) for a, p, y in log["measured"]]
-            if fitter is not None:
-                theta, info = fitter(hist, theta)
-                fit_model = with_parameters(base_params, fit_names, theta)
+            if fit_until is not None and it >= fit_until:
+                # model frozen: keep the last fit; the ILC step below still uses the new data
+                log["theta_std"].append(log["theta_std"][-1])
+                log["chi2"].append(log["chi2"][-1])
+                log["fits"].append(log["fits"][-1])
             else:
-                theta, fit_model, info = ilc.fit_parameters(base_params, fit_names, theta, hist,
-                                                            shots=shots, prior=theta_nom,
-                                                            prior_std=prior_std, scan=scan)
-            log["theta_std"].append(info["theta_std"])
-            log["chi2"].append(info["chi2_per_meas"])
-            log.setdefault("fits", []).append(info.get("fit"))
+                hist = [(array_to_ctrl(a, ctrl0.dt), p, y) for a, p, y in log["measured"]]
+                rescan_ok = chi2_rescan is not None and (rescan_until is None or it < rescan_until)
+                if fitter is not None:
+                    fitter.rescan_chi2 = chi2_rescan if rescan_ok else None
+                    theta, info = fitter(hist, theta)
+                    fit_model = with_parameters(base_params, fit_names, theta)
+                else:
+                    theta, fit_model, info = ilc.fit_parameters(
+                        base_params, fit_names, theta, hist, shots=shots, prior=theta_nom,
+                        prior_std=prior_std, scan=scan,
+                        chi2_rescan=chi2_rescan if rescan_ok else np.inf)
+                log["theta_std"].append(info["theta_std"])
+                log["chi2"].append(info["chi2_per_meas"])
+                log.setdefault("fits", []).append(info.get("fit"))
 
             # 4. relinearize the fitted model at a_k; step with the measured error
             ilc.model = fit_model

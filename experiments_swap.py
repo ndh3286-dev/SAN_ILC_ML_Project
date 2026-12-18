@@ -27,13 +27,17 @@ Hardware errors (--errors)
 --------------------------
   none                  the 0.55 pH crosstalk only
   NAME=VALUE            an extra error on top, e.g. J=0.008 or q2.flux_offset=0.02
-  hidden                the eight hidden errors of the RL notebook
+  hidden                the eight hidden errors of the RL notebook (J and flux offsets: inside
+                        map-fit-replan's 11 parameters, outside fit-replan's 2)
+  unmodeled             errors outside every fitted parameter set: flux-line low-pass filter
+                        (flux_lowpass=TAU ns) and qubit-drive amplitude (drive_scale=S)
 
 Usage (from the repo root)
 --------------------------
     python3 experiments_swap.py runs --seeds 0 1 2 3 4              # all four methods
     python3 experiments_swap.py runs --methods fit-replan map-fit-replan ilc-fitted --errors hidden --seeds 0 1 2
     python3 experiments_swap.py runs --methods ilc-fitted ilc-nominal --n-iter 20 --ilc-gain 0.3 --ilc-track final --out data/swap_ilc
+    python3 experiments_swap.py runs --methods ilc-fitted --errors flux_lowpass=0.5 --seeds 0 --n-iter 50 --ilc-gain 0.3 --ilc-track final --rescan-until 3 --fit-until 5 --out data/swap_ilc_unmod
     python3 experiments_swap.py landscape --run data/swap/fit-replan_none_seed0.npz
 Progress for each run is written to <out>/<run>.log.
 """
@@ -70,7 +74,18 @@ DEFAULTS = dict(
     map_search=dict(n_scan=256, scan_starts=5, max_starts=5, max_nfev=300),
     ilc_gain=1.0,                                     # ILC step gain (ilc-nominal, ilc-fitted)
     ilc_track="trajectory",                           # ILC steps track the nominal trajectory at the measured times
+    rescan_until=None,                                # rerun the global fit search when chi2/meas > 3, on iterations < this (None: always)
+    fit_until=None,                                   # refit only on iterations < fit_until (None: every iteration)
+    probe="basic",                                    # measurements: see PROBES
 )
+
+# Measurement sets (input states x observables, each at n_times times)
+#   basic: |00>, |++>; the 6 single-qubit Paulis                          (2 x 6  = 12 settings per time)
+#   full : |00>, |01>, |10>, |11>, |++>; 6 single-qubit Paulis + 9 two-qubit
+#          correlators P1 (x) P2. |++> stays: computational inputs alone cannot
+#          see the gate's phases                                          (5 x 15 = 75 settings per time)
+PROBES = {"basic": dict(states=[("0", "0"), ("+", "+")], correlators=False),
+          "full": dict(states=[("0", "0"), ("0", "1"), ("1", "0"), ("1", "1"), ("+", "+")], correlators=True)}
 
 
 # --------------------------------------------------------------------------- #
@@ -84,11 +99,14 @@ def _system(d, M=None):
 
 def build_problem(cfg, error=None):
     from two_qubit_model import Controls, TwoQubitModel
-    from ilc import SVDILC, embedded_paulis, product_state, with_parameters
+    from ilc import SVDILC, embedded_paulis, embedded_correlators, product_state, with_parameters
     params = _system(cfg["nominal"])
     model = TwoQubitModel(params)
     real_params = _system(cfg["nominal"], M=cfg["hardware_M"])
-    hw = (with_parameters(real_params, [error[0]], [error[1]]) if error else TwoQubitModel(real_params))
+    if error and error[0] in ("flux_lowpass", "drive_scale"):
+        hw = distorted_model(real_params, *error)
+    else:
+        hw = (with_parameters(real_params, [error[0]], [error[1]]) if error else TwoQubitModel(real_params))
 
     dt, t_edge, t_pi = cfg["dt"], cfg["t_edge"], cfg["t_pi"]
     t_swap = 1 / (4 * params.J) - t_edge / 4.0
@@ -108,14 +126,49 @@ def build_problem(cfg, error=None):
                    np.where(tm <= t_off, 1.0, edge(tm - t_off))))
     ctrl.I[:] = model.p.I_idle[:, None] + env[None, :] * (I_res - model.p.I_idle)[:, None]
 
+    probe = PROBES[cfg.get("probe", "basic")]
     paulis = embedded_paulis(model)
-    states = [product_state(model, "0", "0"), product_state(model, "+", "+")]
+    if probe["correlators"]:
+        paulis.update(embedded_correlators(model))
+    states = [product_state(model, a, b) for a, b in probe["states"]]
     cps = np.unique(np.append(np.arange(cfg["checkpoint_every"], N + 1, cfg["checkpoint_every"]), N))
     ilc = SVDILC(model, states, list(paulis.values()), cps)
     _, U_target = ilc.simulate_rollout(ctrl)
     return dict(params=params, model=model, real_params=real_params, hw=hw, ctrl=ctrl, ilc=ilc,
                 U_target=U_target, required=[len(cps) - 1],
                 shots_per_iter=cfg["n_times"] * len(states) * len(paulis) * cfg["shots"])
+
+
+# Errors outside every parameter set fitted here ("unmodeled"): applied to the controls the
+# hardware receives, inside every hardware rollout. (A drive scale could be modeled, as qilc
+# does, but none of the fits here includes one.)
+#   flux_lowpass=TAU   first-order low-pass on both flux lines (I1, I2), time constant TAU [ns]
+#   drive_scale=S      both qubit drives (ux, uy) scaled by S
+UNMODELED = ["flux_lowpass=0.1", "flux_lowpass=0.2", "flux_lowpass=0.5", "drive_scale=0.9", "drive_scale=0.8"]
+
+
+def distorted_model(params, kind, value):
+    """TwoQubitModel whose rollouts see distorted controls (see UNMODELED)."""
+    from two_qubit_model import Controls, TwoQubitModel
+
+    class DistortedModel(TwoQubitModel):
+        def distort(self, ctrl):
+            if kind == "flux_lowpass":
+                a = 1 - np.exp(-ctrl.dt / value)           # exact for piecewise-constant input
+                I = np.empty_like(ctrl.I)
+                y = ctrl.I[:, 0].copy()                      # line settled at the first value
+                for k in range(ctrl.I.shape[1]):
+                    y = y + a * (ctrl.I[:, k] - y)
+                    I[:, k] = y
+                return Controls(ctrl.dt, I, ctrl.ux, ctrl.uy)
+            if kind == "drive_scale":
+                return Controls(ctrl.dt, ctrl.I, value * ctrl.ux, value * ctrl.uy)
+            raise ValueError(f"unknown unmodeled error {kind!r}")
+
+        def slice_hamiltonians(self, ctrl):
+            return super().slice_hamiltonians(self.distort(ctrl))
+
+    return DistortedModel(params)
 
 
 def parse_error(s):
@@ -139,7 +192,7 @@ def make_map_fitter(cfg, prob, seed):
         m = with_parameters(params, pset.names, theta)
         return np.concatenate([ilc.simulate_rollout(c, model=m, times=t)[0] for c, t, _ in history])
 
-    return MapFitter(pset, predict, cfg["shots"], seed=seed, **cfg["map_search"])
+    return MapFitter(pset, predict, cfg["shots"], seed=seed, **cfg["map_search"])   # rescans set per iteration
 
 
 # --------------------------------------------------------------------------- #
@@ -163,6 +216,7 @@ def run_one(job):
         ilc, ctrl, params = prob["ilc"], prob["ctrl"], prob["params"]
         common = dict(n_iter=cfg["n_iter"], n_times=cfg["n_times"], required_times=prob["required"],
                       shots=cfg["shots"], substeps=cfg["substeps"], seed=seed, r_rank=cfg["r_rank"])
+        fit_opts = dict(chi2_rescan=3.0, rescan_until=cfg["rescan_until"], fit_until=cfg["fit_until"])
         scan = {n: (get_param(params, n) + cfg["scan_lo_hi"][0], get_param(params, n) + cfg["scan_lo_hi"][1])
                 for n in cfg["fit"]}
         if method == "ilc-nominal":
@@ -171,13 +225,13 @@ def run_one(job):
         elif method == "ilc-fitted":
             ctrl_f, log = run_fitted_ilc(ilc, ctrl, prob["U_target"], params, prob["hw"], cfg["fit"], scan=scan,
                                          prior_std=cfg["prior_std"], gain=cfg["ilc_gain"],
-                                         track=cfg["ilc_track"], **common)
+                                         track=cfg["ilc_track"], **fit_opts, **common)
         else:
             fitter = make_map_fitter(cfg, prob, seed) if method == "map-fit-replan" else None
             ctrl_f, log = run_final_unitary_ilc(
                 ilc, ctrl, prob["U_target"], params, prob["hw"], cfg["fit"], scan=scan,
                 prior_std=cfg["prior_std"], n_plan_steps=cfg["n_plan_steps"], anchor=cfg["anchor"],
-                warm_start=False, fitter=fitter, **common)
+                warm_start=False, fitter=fitter, **fit_opts, **common)
 
     names = list(log["fit_names"])
     real = prob["real_params"]
@@ -290,6 +344,15 @@ def main(argv=None):
                    help="ILC step gain for ilc-nominal and ilc-fitted")
     r.add_argument("--ilc-track", choices=["trajectory", "final"], default=DEFAULTS["ilc_track"],
                    help="ILC steps track the nominal trajectory at all measured times, or the final time only")
+    r.add_argument("--rescan-until", type=int, default=None, metavar="K",
+                   help="fits may rerun their global search (when chi2/meas > 3) only on the first K "
+                        "iterations; later fits only refine (faster when an unmodeled error keeps "
+                        "chi2/meas high). Default: always")
+    r.add_argument("--fit-until", type=int, default=None, metavar="N",
+                   help="refit only on the first N iterations, then keep that model (ILC steps continue)")
+    r.add_argument("--probe", choices=list(PROBES), default=DEFAULTS["probe"],
+                   help="measurement set: basic = |00>, |++> x 6 single-qubit Paulis; full = 4 computational "
+                        "inputs + |++> x (6 Paulis + 9 two-qubit correlators). Shots per iteration scale with it")
     r.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     r.add_argument("--out", default="data/swap")
     L = sub.add_parser("landscape")
@@ -308,8 +371,13 @@ def main(argv=None):
     cfg["n_iter"] = a.n_iter
     cfg["ilc_gain"] = a.ilc_gain
     cfg["ilc_track"] = a.ilc_track
+    cfg["rescan_until"] = a.rescan_until
+    if a.fit_until is not None and a.fit_until < 1:
+        sys.exit("--fit-until must be at least 1")
+    cfg["fit_until"] = a.fit_until
+    cfg["probe"] = a.probe
     methods = list(dict.fromkeys(LEGACY.get(m, m) for m in a.methods))
-    errors = [e for x in a.errors for e in (HIDDEN if x == "hidden" else [x])]
+    errors = [e for x in a.errors for e in {"hidden": HIDDEN, "unmodeled": UNMODELED}.get(x, [x])]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     cfg_path = out / "config.json"
@@ -317,6 +385,11 @@ def main(argv=None):
     if "nofit_gain" in stored:                               # renamed key in older output folders
         stored["ilc_gain"] = stored.pop("nofit_gain")
     stored.setdefault("ilc_track", "trajectory")             # new key; older folders tracked the trajectory
+    if "rescan" in stored:                                   # replaced by rescan_until (False meant: never)
+        stored["rescan_until"] = None if stored.pop("rescan") else 0
+    stored.setdefault("rescan_until", None)                  # new keys; older folders used these defaults
+    stored.setdefault("fit_until", None)
+    stored.setdefault("probe", "basic")
     if stored != cfg:
         sys.exit(f"{cfg_path} holds a different configuration; use another --out (or delete it).")
     cfg_path.write_text(json.dumps(cfg, indent=1))

@@ -1,0 +1,21 @@
+iter 0: hardware final-map fidelity 0.02862  theta [0.05 0.05]
+   fit chi2/meas 37.43 (grid scan) | planned model fidelity 0.03595 -> 0.99937 in 20 steps
+iter 1: hardware final-map fidelity 0.27849  theta [-0.4483  0.4881]
+   fit chi2/meas 38.28 (grid scan) | planned model fidelity 0.03942 -> 0.99820 in 20 steps
+iter 2: hardware final-map fidelity 0.90601  theta [0.5491 0.5608]
+   fit chi2/meas 38.97 (grid scan) | planned model fidelity 0.03669 -> 0.99819 in 20 steps
+iter 3: hardware final-map fidelity 0.91015  theta [0.5498 0.5442]
+   fit chi2/meas 39.34 | planned model fidelity 0.03456 -> 0.99819 in 20 steps
+iter 4: hardware final-map fidelity 0.90973  theta [0.5506 0.5365]
+   fit chi2/meas 39.08 | planned model fidelity 0.03242 -> 0.99818 in 20 steps
+iter 5: hardware final-map fidelity 0.90900  theta [0.5515 0.5325]
+   model frozen (fit_until=5): pulse unchanged
+iter 6: hardware final-map fidelity 0.90900  theta [0.5515 0.5325]
+   model frozen (fit_until=5): pulse unchanged
+iter 7: hardware final-map fidelity 0.90900  theta [0.5515 0.5325]
+   model frozen (fit_until=5): pulse unchanged
+iter 8: hardware final-map fidelity 0.90900  theta [0.5515 0.5325]
+   model frozen (fit_until=5): pulse unchanged
+iter 9: hardware final-map fidelity 0.90900  theta [0.5515 0.5325]
+   model frozen (fit_until=5): pulse unchanged
+iter 10: hardware final-map fidelity 0.90900  theta [0.5515 0.5325]
